@@ -18,8 +18,8 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 # Код: две архитектуры и склейка в один файл
-swiftc -O -parse-as-library -target arm64-apple-macos13.0  HeatWatch.swift -o build/HeatWatch-arm64
-swiftc -O -parse-as-library -target x86_64-apple-macos13.0 HeatWatch.swift -o build/HeatWatch-x86_64
+swiftc -O -parse-as-library -target arm64-apple-macos13.0  Sources/*.swift -o build/HeatWatch-arm64
+swiftc -O -parse-as-library -target x86_64-apple-macos13.0 Sources/*.swift -o build/HeatWatch-x86_64
 lipo -create build/HeatWatch-arm64 build/HeatWatch-x86_64 -output "$APP/Contents/MacOS/HeatWatch"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

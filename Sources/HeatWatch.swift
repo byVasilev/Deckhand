@@ -433,17 +433,15 @@ struct Bar: View {
     }
 }
 
-struct ContentView: View {
+struct LoadTab: View {
     @ObservedObject var monitor: Monitor
     @State private var sort: SortMode = .cpu
     @State private var hovered: String?
     @State private var showSystem = true
-    @State private var floating = FloatingController.shared.isVisible
-
     @State private var order: [String] = []
     @State private var tick = 0
     @State private var listHovered = false
-    static let rowCount = 12
+    static let rowCount = 10
 
     /// Свежий порядок по выбранной сортировке
     func computeOrder() -> [String] {
@@ -476,10 +474,14 @@ struct ContentView: View {
             heatCard
             if let t = topCulprit { culpritCard(t) } else { calmCard }
             gauges
-            Picker("", selection: $sort) {
-                ForEach(SortMode.allCases, id: \.self) { Label($0.rawValue, systemImage: $0.symbol).tag($0) }
+            HStack(spacing: 10) {
+                Picker("", selection: $sort) {
+                    ForEach(SortMode.allCases, id: \.self) { Label($0.rawValue, systemImage: $0.symbol).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                Toggle("Системные", isOn: $showSystem).toggleStyle(.checkbox).controlSize(.small)
+                    .help("Показывать системные процессы macOS")
             }
-            .pickerStyle(.segmented).labelsHidden()
 
             VStack(spacing: 0) {
                 ForEach(sorted) { app in row(app) }
@@ -494,31 +496,7 @@ struct ContentView: View {
             }
 
             infoPanel
-
-            Rectangle().fill(Theme.stroke).frame(height: 1)
-            HStack {
-                Toggle("Системные", isOn: $showSystem).toggleStyle(.checkbox)
-                Spacer()
-                Toggle(isOn: Binding(get: { floating }, set: { $0 ? FloatingController.shared.show()
-                                                                  : FloatingController.shared.hide() })) {
-                    Label("Окошко на экране", systemImage: "rectangle.on.rectangle")
-                }
-                .toggleStyle(.button)
-                .help("Маленькое окошко поверх рабочего стола, можно перетаскивать")
-                Button {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
-                } label: { Image(systemName: "chart.bar.xaxis") }
-                .help("Открыть Мониторинг системы")
-                Button("Выйти") { NSApp.terminate(nil) }
-            }
-            .controlSize(.small)
         }
-        .padding(14)
-        .frame(width: 420)
-        .foregroundStyle(Theme.text)
-        .background(Theme.background)
-        .preferredColorScheme(.dark)
-        .tint(Theme.blue)
         .onReceive(monitor.$apps) { _ in
             tick += 1
             // Данные обновляются каждые 2 с, а порядок строк — раз в 12 с (каждый 6-й тик).
@@ -527,11 +505,7 @@ struct ContentView: View {
         }
         .onChange(of: sort) { _ in reorder() }
         .onChange(of: showSystem) { _ in reorder() }
-        .onAppear {
-            reorder()
-            floating = FloatingController.shared.isVisible
-            FloatingController.shared.onChange = { floating = $0 }
-        }
+        .onAppear { reorder() }
     }
 
     var heatCard: some View {
@@ -744,38 +718,87 @@ struct ContentView: View {
 
 // MARK: - Плавающее окошко на рабочем столе
 
+private struct FloatSizeKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
+}
+
 struct FloatingView: View {
     @ObservedObject var monitor: Monitor
     @ObservedObject var controller = FloatingController.shared
+    @ObservedObject var shots = ScreenshotStore.shared
+    @ObservedObject var shelf = ShelfStore.shared
+    @AppStorage(FloatBlocks.loadKey) private var showLoad = true
+    @AppStorage(FloatBlocks.shotsKey) private var showShots = true
+    @AppStorage(FloatBlocks.shelfKey) private var showShelf = true
+
+    static let width: CGFloat = 250
+
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            if showLoad { loadBlock }
+            if showShots { divider; shotsBlock }
+            if showShelf { divider; shelfBlock }
+        }
+        .padding(12)
+        .frame(width: Self.width)
+        .foregroundStyle(Theme.text)
+        .background(Theme.background.opacity(0.95), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(monitor.heat.color.opacity(0.45), lineWidth: 1))
+        .overlay(ToastOverlay())
+        .environment(\.colorScheme, .dark)
+        .contextMenu {
+            Button(controller.pinned ? "Открепить (ездить за мной)" : "Закрепить на этом рабочем столе") {
+                controller.setPinned(!controller.pinned)
+            }
+            Divider()
+            Toggle("Нагрузка", isOn: $showLoad)
+            Toggle("Скриншоты", isOn: $showShots)
+            Toggle("Полка", isOn: $showShelf)
+            Divider()
+            Button("Скрыть окошко") { FloatingController.shared.hide() }
+        }
+        .fixedSize()
+        .background(GeometryReader { Color.clear.preference(key: FloatSizeKey.self, value: $0.size) })
+        .onPreferenceChange(FloatSizeKey.self) { size in
+            Task { @MainActor in FloatingController.shared.fit(size) }
+        }
+    }
+
+    var divider: some View { Rectangle().fill(Theme.stroke).frame(height: 1) }
+
+    var header: some View {
+        HStack(spacing: 6) {
+            Image(systemName: monitor.heat.symbol).foregroundStyle(monitor.heat.color)
+            Text(monitor.heat.title).font(.caption).bold().lineLimit(1)
+            Spacer()
+            Button { controller.setPinned(!controller.pinned) } label: {
+                Image(systemName: controller.pinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(controller.pinned ? 0 : 45))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(controller.pinned ? Theme.amber : Theme.secondary)
+            .help(controller.pinned
+                  ? "Закреплено на этом рабочем столе. Нажмите, чтобы окошко ездило за вами"
+                  : "Окошко ездит за вами по рабочим столам. Нажмите, чтобы закрепить здесь")
+            Button { FloatingController.shared.hide() } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(.plain).foregroundStyle(Theme.secondary).help("Скрыть окошко")
+        }
+    }
+
+    var loadBlock: some View {
         let cpuFrac = monitor.totalCPU / Double(monitor.cores * 100)
         let memFrac = Double(monitor.usedMemory) / Double(max(1, monitor.totalMemory))
         let top = Array(monitor.apps.sorted { $0.cpu > $1.cpu }.prefix(3))
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: monitor.heat.symbol).foregroundStyle(monitor.heat.color)
-                Text(monitor.heat.title).font(.caption).bold().lineLimit(1)
-                Spacer()
-                Button { controller.setPinned(!controller.pinned) } label: {
-                    Image(systemName: controller.pinned ? "pin.fill" : "pin")
-                        .font(.system(size: 10, weight: .semibold))
-                        .rotationEffect(.degrees(controller.pinned ? 0 : 45))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(controller.pinned ? Theme.amber : Theme.secondary)
-                .help(controller.pinned
-                      ? "Закреплено на этом рабочем столе. Нажмите, чтобы окошко ездило за вами"
-                      : "Окошко ездит за вами по рабочим столам. Нажмите, чтобы закрепить здесь")
-                Button { FloatingController.shared.hide() } label: {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
-                }
-                .buttonStyle(.plain).foregroundStyle(Theme.secondary).help("Скрыть окошко")
-            }
+        return VStack(alignment: .leading, spacing: 8) {
             mini("CPU", String(format: "%.0f%%", cpuFrac * 100), cpuFrac,
                  cpuFrac > 0.6 ? Theme.red : cpuFrac > 0.3 ? Theme.amber : Theme.green)
             mini("RAM", formatBytes(monitor.usedMemory), memFrac,
                  memFrac > 0.85 ? Theme.red : memFrac > 0.7 ? Theme.amber : Theme.blue)
-            Rectangle().fill(Theme.stroke).frame(height: 1)
             ForEach(top) { app in
                 let level = Level(cpu: app.cpu)
                 HStack(spacing: 6) {
@@ -796,18 +819,55 @@ struct FloatingView: View {
                 }
             }
         }
-        .padding(12)
-        .frame(width: 220)
-        .foregroundStyle(Theme.text)
-        .background(Theme.background.opacity(0.94), in: RoundedRectangle(cornerRadius: 14))
-        .environment(\.colorScheme, .dark)
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(monitor.heat.color.opacity(0.45), lineWidth: 1))
-        .contextMenu {
-            Button(controller.pinned ? "Открепить (ездить за мной)" : "Закрепить на этом рабочем столе") {
-                controller.setPinned(!controller.pinned)
+    }
+
+    var shotsBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            blockTitle("Скриншоты", symbol: "camera.viewfinder") {
+                if !shots.items.isEmpty {
+                    FloatDragAll(urls: { shots.items.prefix(3).map(\.url) }, help: "Потяните, чтобы перетащить 3 последних снимка разом")
+                }
             }
-            Button("Скрыть окошко") { FloatingController.shared.hide() }
+            if shots.accessDenied {
+                Text("Нет доступа к папке снимков. Откройте вкладку «Скриншоты» в главном окне.")
+                    .font(.caption2).foregroundStyle(Theme.secondary)
+            } else if shots.items.isEmpty {
+                Text("Сделайте снимок (⇧⌘4), он появится здесь").font(.caption2).foregroundStyle(Theme.secondary)
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(shots.items.prefix(3)) { ShotTile(item: $0, height: 50, showCaption: false) }
+                }
+            }
         }
+    }
+
+    var shelfBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            blockTitle(shelf.items.isEmpty ? "Полка" : "Полка · \(shelf.items.count)", symbol: "tray.full") {
+                if !shelf.items.isEmpty {
+                    FloatDragAll(urls: { shelf.items }, help: "Потяните, чтобы перетащить всё с полки разом")
+                    Button { shelf.clear() } label: { Image(systemName: "trash").font(.system(size: 10)) }
+                        .buttonStyle(.plain).foregroundStyle(Theme.secondary).help("Очистить полку")
+                }
+            }
+            ForEach(shelf.items.prefix(4), id: \.self) { url in
+                ShelfRow(url: url).font(.caption)
+            }
+            if shelf.items.count > 4 {
+                Text("и ещё \(shelf.items.count - 4)…").font(.caption2).foregroundStyle(Theme.secondary)
+            }
+            ShelfDropZone(compact: true)
+        }
+    }
+
+    func blockTitle<Trailing: View>(_ title: String, symbol: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.caption2)
+            Text(title).font(.caption).bold()
+            Spacer()
+            trailing()
+        }
+        .foregroundStyle(Theme.secondary)
     }
 
     func mini(_ title: String, _ value: String, _ frac: Double, _ color: Color) -> some View {
@@ -816,6 +876,21 @@ struct FloatingView: View {
             Bar(fraction: frac, color: color)
             Text(value).font(.caption.monospacedDigit()).frame(width: 50, alignment: .trailing)
         }
+    }
+}
+
+/// Маленькая «ручка» в заголовке блока: тянете её — уезжают все файлы блока.
+struct FloatDragAll: View {
+    let urls: () -> [URL]
+    let help: String
+    @State private var hover = false
+    var body: some View {
+        Image(systemName: "hand.draw.fill")
+            .font(.system(size: 11))
+            .foregroundStyle(hover ? Theme.blue : Theme.secondary)
+            .frame(width: 18, height: 16)
+            .fileDrag(urls: urls, onClick: { FileActions.copy(urls()) }, onHover: { hover = $0 })
+            .help(help)
     }
 }
 
@@ -847,6 +922,7 @@ final class FloatingController: ObservableObject {
         guard let monitor else { return }
         if panel == nil {
             let host = NSHostingView(rootView: FloatingView(monitor: monitor))
+            host.sizingOptions = []   // размер окна задаём сами (fit), привязав его к верхнему краю
             host.setFrameSize(host.fittingSize)
             let p = NSPanel(contentRect: host.frame,
                             styleMask: [.borderless, .nonactivatingPanel],
@@ -879,6 +955,17 @@ final class FloatingController: ObservableObject {
     }
 
     func toggle() { isVisible ? hide() : show() }
+
+    /// Подгоняем окно под содержимое, сохраняя положение верхнего края
+    func fit(_ size: CGSize) {
+        guard let p = panel, size.width > 0, size.height > 0 else { return }
+        var f = p.frame
+        guard abs(f.width - size.width) > 0.5 || abs(f.height - size.height) > 0.5 else { return }
+        let top = f.maxY
+        f.size = size
+        f.origin.y = top - size.height
+        p.setFrame(f, display: true)
+    }
 }
 
 struct MenuLabel: View {
@@ -900,6 +987,8 @@ struct HeatWatchApp: App {
 
     init() {
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        _ = ScreenshotStore.shared   // начинаем следить за папкой снимков сразу при запуске
+        _ = ShelfStore.shared
         // Режим проверки: HeatWatch --dump печатает таблицу и выходит
         guard CommandLine.arguments.contains("--dump") else { return }
         let m = Monitor()
@@ -913,15 +1002,28 @@ struct HeatWatchApp: App {
             for a in m.apps.sorted(by: { $0.memoryBytes > $1.memoryBytes }).prefix(6) {
                 print(String(format: "%8@  %@", formatBytes(a.memoryBytes), a.name))
             }
+            if let first = ScreenshotStore.shared.items.first {
+                Task { @MainActor in
+                    let img = await Thumbs.shared.thumbnail(first.url)
+                    let isIcon = img.size.width <= 32 || img.representations.contains { $0 is NSPDFImageRep }
+                    print("thumb test:", first.url.lastPathComponent, img.size, isIcon ? "ICON" : "OK")
+                }
+            }
             print("-- explanations")
             for a in m.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(8) { print("•", a.name, "→", explain(a)) }
             if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
-                let r = ImageRenderer(content: ContentView(monitor: m).background(Theme.background))
-                r.scale = 2
-                if let img = r.nsImage, let tiff = img.tiffRepresentation,
-                   let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
-                    try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+                Snapshot.on = true
+                let savedTab = UserDefaults.standard.string(forKey: "mainTab")
+                for t in MainTab.allCases {
+                    UserDefaults.standard.set(t.rawValue, forKey: "mainTab")
+                    let r = ImageRenderer(content: MainView(monitor: m).background(Theme.background))
+                    r.scale = 2
+                    if let img = r.nsImage, let tiff = img.tiffRepresentation,
+                       let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1] + ".\(t.rawValue).png"))
+                    }
                 }
+                UserDefaults.standard.set(savedTab ?? "load", forKey: "mainTab")
                 let r2 = ImageRenderer(content: FloatingView(monitor: m).padding(20).background(Color.teal.opacity(0.5)))
                 r2.scale = 2
                 if let img = r2.nsImage, let tiff = img.tiffRepresentation,
@@ -929,12 +1031,12 @@ struct HeatWatchApp: App {
                     try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1] + ".float.png"))
                 }
             }
-            exit(0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
         }
     }
     var body: some Scene {
         MenuBarExtra {
-            ContentView(monitor: monitor)
+            MainView(monitor: monitor)
         } label: {
             MenuLabel(monitor: monitor)
         }
