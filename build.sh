@@ -1,9 +1,9 @@
 #!/bin/bash
-# Собирает HeatWatch.app (универсальная сборка: Apple Silicon + Intel) рядом со скриптом.
+# Собирает Deckhand.app (универсальная сборка: Apple Silicon + Intel) рядом со скриптом.
 set -e
 cd "$(dirname "$0")"
-APP=HeatWatch.app
-VERSION=1.2
+APP=Deckhand.app
+VERSION=1.3
 rm -rf "$APP" build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build
 
@@ -18,20 +18,20 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 # Код: две архитектуры и склейка в один файл
-swiftc -O -parse-as-library -target arm64-apple-macos13.0  Sources/*.swift -o build/HeatWatch-arm64
-swiftc -O -parse-as-library -target x86_64-apple-macos13.0 Sources/*.swift -o build/HeatWatch-x86_64
-lipo -create build/HeatWatch-arm64 build/HeatWatch-x86_64 -output "$APP/Contents/MacOS/HeatWatch"
+swiftc -O -parse-as-library -target arm64-apple-macos13.0  Sources/*.swift -o build/Deckhand-arm64
+swiftc -O -parse-as-library -target x86_64-apple-macos13.0 Sources/*.swift -o build/Deckhand-x86_64
+lipo -create build/Deckhand-arm64 build/Deckhand-x86_64 -output "$APP/Contents/MacOS/Deckhand"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>HeatWatch</string>
-<key>CFBundleDisplayName</key><string>HeatWatch</string>
+<key>CFBundleName</key><string>Deckhand</string>
+<key>CFBundleDisplayName</key><string>Deckhand</string>
 <key>CFBundleDevelopmentRegion</key><string>ru</string>
 <key>CFBundleLocalizations</key><array><string>ru</string></array>
 <key>CFBundleIdentifier</key><string>io.github.byvasilev.heatwatch</string>
-<key>CFBundleExecutable</key><string>HeatWatch</string>
+<key>CFBundleExecutable</key><string>Deckhand</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>

@@ -1,4 +1,4 @@
-// HeatWatch — показывает в строке меню, какие программы сильнее всего грузят Mac.
+// Deckhand — помощник в строке меню Mac: нагрузка и температура, скриншоты, полка, место на диске.
 import SwiftUI
 import AppKit
 import Darwin
@@ -373,7 +373,7 @@ private let knownProcesses: [(match: String, text: String)] = [
     ("WindowManager", "Окна, Stage Manager, переключение рабочих столов."),
     ("mds_stores", "Spotlight: хранит индекс поиска."),
     ("claude", "Claude Code: ассистент в терминале или приложении Claude."),
-    ("HeatWatch", "Это приложение. Оно само почти ничего не потребляет."),
+    ("Deckhand", "Это приложение. Оно само почти ничего не потребляет."),
 ]
 
 func explain(_ app: AppUsage) -> String {
@@ -1051,14 +1051,14 @@ struct MenuLabel: View {
 }
 
 @main
-struct HeatWatchApp: App {
+struct DeckhandApp: App {
     @StateObject private var monitor = Monitor()
 
     init() {
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
         _ = ScreenshotStore.shared   // начинаем следить за папкой снимков сразу при запуске
         _ = ShelfStore.shared
-        // Режим проверки: HeatWatch --dump печатает таблицу и выходит
+        // Режим проверки: Deckhand --dump печатает таблицу и выходит
         guard CommandLine.arguments.contains("--dump") else { return }
         let m = Monitor()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
@@ -1083,13 +1083,13 @@ struct HeatWatchApp: App {
                 let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/pmset"); t.arguments = ["-g", "assertions"]
                 let pipe = Pipe(); t.standardOutput = pipe; try? t.run(); t.waitUntilExit()
                 let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                print("awake holding:", KeepAwake.shared.holding, "| in pmset:", out.contains("HeatWatch"))
+                print("awake holding:", KeepAwake.shared.holding, "| in pmset:", out.contains("Deckhand"))
                 KeepAwake.shared.stop()
                 print("awake after stop:", KeepAwake.shared.holding)
             }
             print("-- explanations")
             for a in m.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(8) { print("•", a.name, "→", explain(a)) }
-            // HeatWatch --dump --tab-test disk files|apps out.png : настоящий снимок главного окна на вкладке
+            // Deckhand --dump --tab-test disk files|apps out.png : настоящий снимок главного окна на вкладке
             if let i = CommandLine.arguments.firstIndex(of: "--tab-test"), i + 3 < CommandLine.arguments.count {
                 let tabName = CommandLine.arguments[i + 1], sub = CommandLine.arguments[i + 2], out = CommandLine.arguments[i + 3]
                 Task { @MainActor in

@@ -187,7 +187,7 @@ final class KeepAwake: ObservableObject {
         guard !holding else { return }
         let type = (keepDisplay ? kIOPMAssertionTypePreventUserIdleDisplaySleep : kIOPMAssertionTypePreventUserIdleSystemSleep) as CFString
         if IOPMAssertionCreateWithName(type, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                       "HeatWatch: «Не засыпать»" as CFString, &assertionID) == kIOReturnSuccess {
+                                       "Deckhand: «Не засыпать»" as CFString, &assertionID) == kIOReturnSuccess {
             holding = true
         }
     }

@@ -1,4 +1,6 @@
-// Рисует иконку HeatWatch (1024×1024) и сохраняет PNG.
+// Рисует иконку Deckhand (1024×1024) и сохраняет PNG.
+// Тёмная графитовая панель из четырёх ячеек — по одной на каждую функцию:
+// нагрузка (полоски), скриншоты (видоискатель), полка (лоток), диск (кольцо заполнения).
 // Использование: swift make_icon.swift out.png
 import AppKit
 
@@ -9,6 +11,7 @@ func rgb(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
     NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
             blue: CGFloat(v & 0xFF) / 255, alpha: a)
 }
+let green = rgb(0x5FD38D), amber = rgb(0xF5B041), red = rgb(0xFF6B6B), blue = rgb(0x6AAEFF)
 
 let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size), pixelsHigh: Int(size),
                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -17,10 +20,9 @@ NSGraphicsContext.saveGraphicsState()
 NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
 let ctx = NSGraphicsContext.current!.cgContext
 
-// --- Фон: графитовый «сквиркл» по сетке иконок macOS (824 из 1024, отступ 100)
+// --- Фон: графитовый «сквиркл» по сетке иконок macOS
 let bgRect = CGRect(x: 100, y: 100, width: 824, height: 824)
 let bgPath = NSBezierPath(roundedRect: bgRect, xRadius: 185, yRadius: 185)
-
 ctx.saveGState()
 let shadow = NSShadow()
 shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
@@ -33,97 +35,114 @@ ctx.restoreGState()
 
 ctx.saveGState()
 bgPath.addClip()
-NSGradient(colors: [rgb(0x34363C), rgb(0x1E1F23), rgb(0x16171A)],
-           atLocations: [0, 0.55, 1], colorSpace: .deviceRGB)!.draw(in: bgRect, angle: -90)
-// мягкий тёплый отсвет снизу
-NSGradient(colors: [rgb(0xFF6B4A, 0.22), rgb(0xFF6B4A, 0)])!
-    .draw(fromCenter: NSPoint(x: 430, y: 250), radius: 0, toCenter: NSPoint(x: 430, y: 250), radius: 520, options: [])
+NSGradient(colors: [rgb(0x34363C), rgb(0x1F2024), rgb(0x16171A)], atLocations: [0, 0.55, 1],
+           colorSpace: .deviceRGB)!.draw(in: bgRect, angle: -90)
+// мягкий голубой отсвет сверху
+NSGradient(colors: [rgb(0x6AAEFF, 0.16), rgb(0x6AAEFF, 0)])!
+    .draw(fromCenter: NSPoint(x: 512, y: 860), radius: 0, toCenter: NSPoint(x: 512, y: 860), radius: 560, options: [])
 ctx.restoreGState()
-
-// тонкая светлая кромка
 rgb(0xFFFFFF, 0.08).setStroke()
 let edge = NSBezierPath(roundedRect: bgRect.insetBy(dx: 2, dy: 2), xRadius: 183, yRadius: 183)
 edge.lineWidth = 4
 edge.stroke()
 
-// --- Термометр
-let tubeX: CGFloat = 340, tubeW: CGFloat = 150
-let tubeBottom: CGFloat = 330, tubeTop: CGFloat = 800
-let bulbC = NSPoint(x: tubeX + tubeW / 2, y: 300), bulbR: CGFloat = 125
-
-func thermoPath(inset: CGFloat) -> NSBezierPath {
-    let tube = NSBezierPath(roundedRect: CGRect(x: tubeX + inset, y: tubeBottom, width: tubeW - inset * 2,
-                                                height: tubeTop - tubeBottom - inset),
-                            xRadius: (tubeW - inset * 2) / 2, yRadius: (tubeW - inset * 2) / 2)
-    let bulb = NSBezierPath(ovalIn: CGRect(x: bulbC.x - bulbR + inset, y: bulbC.y - bulbR + inset,
-                                           width: (bulbR - inset) * 2, height: (bulbR - inset) * 2))
-    tube.append(bulb)
-    return tube
+// --- Сетка 2×2
+let gap: CGFloat = 36
+let pad: CGFloat = 92
+let cell = (bgRect.width - pad * 2 - gap) / 2
+func cellRect(col: Int, row: Int) -> CGRect {   // row 0 — верхний ряд
+    CGRect(x: bgRect.minX + pad + CGFloat(col) * (cell + gap),
+           y: bgRect.maxY - pad - cell - CGFloat(row) * (cell + gap),
+           width: cell, height: cell)
 }
-
-// корпус (стекло)
-ctx.saveGState()
-let glass = thermoPath(inset: 0)
-glass.windingRule = .nonZero
-rgb(0x3A3D44).setFill()
-glass.fill()
-ctx.restoreGState()
-
-// внутренняя полость
-let cavity = thermoPath(inset: 26)
-rgb(0x15161A).setFill()
-cavity.fill()
-
-// «ртуть»: градиент зелёный → жёлтый → красный снизу вверх, заполнена на ~70%
-ctx.saveGState()
-cavity.addClip()
-let mercuryTop: CGFloat = 640
-NSBezierPath(rect: CGRect(x: 0, y: 0, width: size, height: mercuryTop)).addClip()
-NSGradient(colors: [rgb(0xFF6B6B), rgb(0xFF6B6B), rgb(0xF5B041), rgb(0x5FD38D)],
-           atLocations: [0, 0.3, 0.62, 1], colorSpace: .deviceRGB)!
-    .draw(in: CGRect(x: 0, y: 170, width: size, height: mercuryTop - 170), angle: -90)
-// блик на колбе
-NSGradient(colors: [NSColor.white.withAlphaComponent(0.45), NSColor.white.withAlphaComponent(0)])!
-    .draw(fromCenter: NSPoint(x: bulbC.x - 40, y: bulbC.y + 40), radius: 0,
-          toCenter: NSPoint(x: bulbC.x - 40, y: bulbC.y + 40), radius: 90, options: [])
-ctx.restoreGState()
-
-// поверхность ртути
-ctx.saveGState()
-cavity.addClip()
-rgb(0xFFFFFF, 0.35).setFill()
-NSBezierPath(rect: CGRect(x: tubeX, y: mercuryTop - 6, width: tubeW, height: 6)).fill()
-ctx.restoreGState()
-
-// блик на трубке
-ctx.saveGState()
-let shine = NSBezierPath(roundedRect: CGRect(x: tubeX + 40, y: 420, width: 18, height: 330), xRadius: 9, yRadius: 9)
-rgb(0xFFFFFF, 0.16).setFill()
-shine.fill()
-ctx.restoreGState()
-
-// деления шкалы
-rgb(0x9A9DA3, 0.9).setFill()
-for i in 0..<6 {
-    let y = 430 + CGFloat(i) * 68
-    let w: CGFloat = i % 2 == 0 ? 64 : 40
-    NSBezierPath(roundedRect: CGRect(x: tubeX + tubeW + 22, y: y, width: w, height: 14), xRadius: 7, yRadius: 7).fill()
-}
-
-// --- Полоски нагрузки справа (как в приложении)
-let bars: [(CGFloat, UInt32)] = [(0.92, 0xFF6B6B), (0.62, 0xF5B041), (0.38, 0x5FD38D)]
-let barX: CGFloat = 640, barW: CGFloat = 200, barH: CGFloat = 40
-for (i, b) in bars.enumerated() {
-    let y = 640 - CGFloat(i) * 92
-    rgb(0x34363B).setFill()
-    NSBezierPath(roundedRect: CGRect(x: barX, y: y, width: barW, height: barH), xRadius: barH / 2, yRadius: barH / 2).fill()
-    let fill = NSBezierPath(roundedRect: CGRect(x: barX, y: y, width: barW * b.0, height: barH),
-                            xRadius: barH / 2, yRadius: barH / 2)
+func drawCell(_ r: CGRect, glow: NSColor) {
+    let p = NSBezierPath(roundedRect: r, xRadius: 58, yRadius: 58)
     ctx.saveGState()
-    fill.addClip()
-    NSGradient(colors: [rgb(b.1, 0.7), rgb(b.1)])!.draw(in: fill.bounds, angle: 0)
+    p.addClip()
+    NSGradient(colors: [rgb(0x34363C), rgb(0x2A2C31)])!.draw(in: r, angle: -90)
+    NSGradient(colors: [glow.withAlphaComponent(0.20), glow.withAlphaComponent(0)])!
+        .draw(fromCenter: NSPoint(x: r.midX, y: r.midY), radius: 0,
+              toCenter: NSPoint(x: r.midX, y: r.midY), radius: cell * 0.75, options: [])
     ctx.restoreGState()
+    rgb(0xFFFFFF, 0.07).setStroke()
+    p.lineWidth = 3
+    p.stroke()
 }
+func roundedLine(from a: NSPoint, to b: NSPoint, width: CGFloat, color: NSColor) {
+    let p = NSBezierPath()
+    p.move(to: a); p.line(to: b)
+    p.lineWidth = width
+    p.lineCapStyle = .round
+    p.lineJoinStyle = .round
+    color.setStroke()
+    p.stroke()
+}
+
+// 1. Нагрузка: три полоски
+let c1 = cellRect(col: 0, row: 0)
+drawCell(c1, glow: amber)
+let bars: [(CGFloat, NSColor)] = [(0.9, red), (0.62, amber), (0.36, green)]
+let barH: CGFloat = 30, barW = cell - 96
+for (i, b) in bars.enumerated() {
+    let y = c1.maxY - 74 - CGFloat(i) * 62 - barH
+    let track = CGRect(x: c1.minX + 48, y: y, width: barW, height: barH)
+    rgb(0x1C1D20).setFill()
+    NSBezierPath(roundedRect: track, xRadius: barH / 2, yRadius: barH / 2).fill()
+    b.1.setFill()
+    NSBezierPath(roundedRect: CGRect(x: track.minX, y: y, width: barW * b.0, height: barH),
+                 xRadius: barH / 2, yRadius: barH / 2).fill()
+}
+
+// 2. Скриншоты: уголки видоискателя и точка
+let c2 = cellRect(col: 1, row: 0)
+drawCell(c2, glow: blue)
+let f = c2.insetBy(dx: 62, dy: 62)
+let L: CGFloat = 48, W: CGFloat = 20
+for (corner, dx, dy) in [(NSPoint(x: f.minX, y: f.maxY), 1.0, -1.0), (NSPoint(x: f.maxX, y: f.maxY), -1.0, -1.0),
+                         (NSPoint(x: f.minX, y: f.minY), 1.0, 1.0), (NSPoint(x: f.maxX, y: f.minY), -1.0, 1.0)] {
+    let p = NSBezierPath()
+    p.move(to: NSPoint(x: corner.x, y: corner.y + dy * L))
+    p.line(to: corner)
+    p.line(to: NSPoint(x: corner.x + dx * L, y: corner.y))
+    p.lineWidth = W; p.lineCapStyle = .round; p.lineJoinStyle = .round
+    blue.setStroke(); p.stroke()
+}
+rgb(0xE8E9EB).setFill()
+NSBezierPath(ovalIn: CGRect(x: c2.midX - 26, y: c2.midY - 26, width: 52, height: 52)).fill()
+
+// 3. Полка: лоток со стрелкой внутрь
+let c3 = cellRect(col: 0, row: 1)
+drawCell(c3, glow: green)
+let tray = NSBezierPath()
+let tx0 = c3.minX + 56, tx1 = c3.maxX - 56, ty = c3.minY + 66, th: CGFloat = 76
+tray.move(to: NSPoint(x: tx0, y: ty + th))
+tray.line(to: NSPoint(x: tx0, y: ty))
+tray.line(to: NSPoint(x: tx1, y: ty))
+tray.line(to: NSPoint(x: tx1, y: ty + th))
+tray.lineWidth = 20; tray.lineCapStyle = .round; tray.lineJoinStyle = .round
+rgb(0xE8E9EB).setStroke(); tray.stroke()
+roundedLine(from: NSPoint(x: c3.midX, y: c3.maxY - 58), to: NSPoint(x: c3.midX, y: ty + 46), width: 20, color: green)
+let arrow = NSBezierPath()
+arrow.move(to: NSPoint(x: c3.midX - 40, y: ty + 86))
+arrow.line(to: NSPoint(x: c3.midX, y: ty + 46))
+arrow.line(to: NSPoint(x: c3.midX + 40, y: ty + 86))
+arrow.lineWidth = 20; arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round
+green.setStroke(); arrow.stroke()
+
+// 4. Диск: кольцо заполнения
+let c4 = cellRect(col: 1, row: 1)
+drawCell(c4, glow: blue)
+let center = NSPoint(x: c4.midX, y: c4.midY), radius: CGFloat = cell / 2 - 66
+let ring = NSBezierPath()
+ring.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+ring.lineWidth = 26
+rgb(0x1C1D20).setStroke(); ring.stroke()
+let fill = NSBezierPath()
+fill.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 0.72 * 360, clockwise: true)
+fill.lineWidth = 26; fill.lineCapStyle = .round
+blue.setStroke(); fill.stroke()
+rgb(0xE8E9EB).setFill()
+NSBezierPath(ovalIn: CGRect(x: center.x - 14, y: center.y - 14, width: 28, height: 28)).fill()
 
 NSGraphicsContext.restoreGraphicsState()
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

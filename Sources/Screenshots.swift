@@ -237,7 +237,7 @@ struct ScreenshotsTab: View {
         VStack(spacing: 8) {
             Image(systemName: "lock.shield").font(.system(size: 34)).foregroundStyle(Theme.amber)
             Text("Нет доступа к папке со снимками").font(.callout).bold()
-            Text("Разрешите HeatWatch доступ к этой папке: Системные настройки → Конфиденциальность и безопасность → Файлы и папки.")
+            Text("Разрешите Deckhand доступ к этой папке: Системные настройки → Конфиденциальность и безопасность → Файлы и папки.")
                 .font(.caption).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
             Button("Открыть настройки") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!)

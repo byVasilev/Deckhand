@@ -11,15 +11,32 @@ final class ShelfStore: ObservableObject {
     /// Сюда сохраняются картинки и текст, брошенные не файлом (например, картинка из браузера).
     let dropFolder: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("HeatWatch/Полка", isDirectory: true)
+        return base.appendingPathComponent("Deckhand/Полка", isDirectory: true)
     }()
 
     private let key = "shelfItems"
 
     private init() {
+        migrateFromHeatWatch()
         let paths = UserDefaults.standard.stringArray(forKey: key) ?? []
         items = paths.map { URL(fileURLWithPath: $0) }
         prune()
+    }
+
+    /// Приложение раньше называлось HeatWatch: переносим папку полки и пути к её файлам
+    private func migrateFromHeatWatch() {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let oldRoot = base.appendingPathComponent("HeatWatch", isDirectory: true)
+        let oldShelf = oldRoot.appendingPathComponent("Полка", isDirectory: true)
+        guard fm.fileExists(atPath: oldShelf.path), !fm.fileExists(atPath: dropFolder.path) else { return }
+        try? fm.createDirectory(at: dropFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? fm.moveItem(at: oldShelf, to: dropFolder)) != nil else { return }
+        try? fm.removeItem(at: oldRoot)   // удалится, только если пуста
+        let paths = (UserDefaults.standard.stringArray(forKey: key) ?? []).map {
+            $0.hasPrefix(oldShelf.path) ? dropFolder.path + $0.dropFirst(oldShelf.path.count) : $0
+        }
+        UserDefaults.standard.set(paths, forKey: key)
     }
 
     private func save() { UserDefaults.standard.set(items.map(\.path), forKey: key) }
