@@ -589,19 +589,41 @@ struct FileRow: View {
                       onHover: { hover = $0 },
                       menu: { store.menu(for: file) })
 
-            ZStack {
+            // Кнопки справа появляются при наведении: «Показать в Finder» и «В Корзину».
+            // Место под них зарезервировано всегда, чтобы строка не дёргалась.
+            HStack(spacing: 10) {
                 if hover {
+                    RevealButton(url: file.url, highlighted: true)
                     Button { store.trash([file]) } label: { Image(systemName: "trash") }
                         .buttonStyle(.plain).foregroundStyle(Theme.red)
                         .help("В Корзину")
                 }
             }
-            .frame(width: 16)
+            .frame(width: 44, alignment: .trailing)
         }
         .font(.callout)
         .padding(.horizontal, 6).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Theme.blue.opacity(0.14) : (hover ? Theme.cardHover : .clear)))
-        .help(file.url.path)
+        .help("\(file.url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))\nКлик — выбрать · двойной клик — открыть · 📁 — показать в Finder")
+    }
+}
+
+/// Кнопка с папкой: открывает Finder на папке файла и выделяет сам файл
+struct RevealButton: View {
+    let url: URL
+    var highlighted = false
+    @State private var hover = false
+    var body: some View {
+        Button { FileActions.reveal([url]) } label: {
+            Image(systemName: hover ? "folder.fill" : "folder")
+                .font(.system(size: 13))
+                .foregroundStyle(hover ? Theme.blue : (highlighted ? Theme.text : Theme.secondary))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help("Показать в Finder: откроется папка, где лежит файл, и он будет выделен")
     }
 }
 

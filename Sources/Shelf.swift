@@ -134,12 +134,15 @@ struct ShelfRow: View {
                               menu: { ShelfStore.shared.menu(for: url) })
         .overlay(alignment: .trailing) {
             if hover {
-                Button { ShelfStore.shared.remove(url) } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 14))
+                HStack(spacing: 8) {
+                    RevealButton(url: url, highlighted: true)
+                    Button { ShelfStore.shared.remove(url) } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 14))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.secondary)
+                    .help("Убрать с полки (сам файл останется на месте)")
                 }
-                .buttonStyle(.plain).foregroundStyle(Theme.secondary)
                 .padding(.trailing, 10)
-                .help("Убрать с полки (сам файл останется на месте)")
             }
         }
         .help(url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
