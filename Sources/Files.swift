@@ -319,3 +319,146 @@ enum DropReader {
         return handled
     }
 }
+
+// MARK: - Подсказка при наведении
+//
+// Системные подсказки (.help) появляются поздно, а в плавающем окошке не появляются вовсе:
+// macOS показывает их только в активном окне. Поэтому рисуем свои.
+
+enum TipPlacement { case above, below, left }
+/// Для проверки (--panel-test): подсказка у булавки показывается сама
+enum TipTest { nonisolated(unsafe) static var on = false }
+
+struct TipBubble: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Theme.text)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.cardHover))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.stroke))
+            .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+            .padding(8)   // место под тень
+    }
+}
+
+/// Подсказка живёт в собственном маленьком окне поверх всего:
+/// её не обрезают края окна и не перекрывают соседние элементы.
+@MainActor
+final class TipWindow {
+    static let shared = TipWindow()
+    private var panel: NSPanel?
+    private(set) var owner: UUID?
+    private(set) var lastFrame: NSRect = .zero
+
+    func show(_ text: String, near r: NSRect, placement: TipPlacement, align: HorizontalAlignment, owner id: UUID) {
+        let host = NSHostingView(rootView: TipBubble(text: text))
+        let size = host.fittingSize
+        let p = panel ?? makePanel()
+        p.contentView = host
+        let inset: CGFloat = 8 - 4   // тень даёт 8 pt прозрачного поля, зазор до значка 4 pt
+        var x: CGFloat, y: CGFloat
+        switch placement {
+        case .left:
+            x = r.minX - size.width + inset; y = r.midY - size.height / 2
+        case .above, .below:
+            switch align {
+            case .leading: x = r.minX - 8
+            case .trailing: x = r.maxX - size.width + 8
+            default: x = r.midX - size.width / 2
+            }
+            y = placement == .above ? r.maxY - inset : r.minY - size.height + inset
+        }
+        if let vis = (NSScreen.screens.first { $0.frame.intersects(r) } ?? NSScreen.main)?.visibleFrame {
+            x = min(max(x, vis.minX), vis.maxX - size.width)
+            y = min(max(y, vis.minY), vis.maxY - size.height)
+        }
+        lastFrame = NSRect(x: x, y: y, width: size.width, height: size.height)
+        p.setFrame(lastFrame, display: true)
+        p.orderFrontRegardless()
+        owner = id
+    }
+
+    func hide(owner id: UUID) {
+        guard owner == id else { return }
+        panel?.orderOut(nil)
+        owner = nil
+    }
+
+    private func makePanel() -> NSPanel {
+        let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = true
+        p.level = .popUpMenu
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.appearance = NSAppearance(named: .darkAqua)
+        panel = p
+        return p
+    }
+
+    /// Для проверки: снимок окна подсказки
+    func capture(to path: String) {
+        guard let v = panel?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+}
+
+/// Невидимая точка привязки: даёт экранные координаты значка
+final class TipAnchorBox { weak var view: NSView? }
+private struct TipAnchor: NSViewRepresentable {
+    let box: TipAnchorBox
+    func makeNSView(context: Context) -> NSView { let v = PassThroughView(); box.view = v; return v }
+    func updateNSView(_ v: NSView, context: Context) { box.view = v }
+    final class PassThroughView: NSView { override func hitTest(_ p: NSPoint) -> NSView? { nil } }
+}
+
+private struct HoverTip: ViewModifier {
+    let text: String
+    let placement: TipPlacement
+    let align: HorizontalAlignment
+    var external: Bool? = nil   // если значок сам следит за наведением (AppKit-ручки), берём его состояние
+    @State private var id = UUID()
+    @State private var box = TipAnchorBox()
+    @State private var pending: DispatchWorkItem?
+
+    private func hoverChanged(_ inside: Bool) {
+        pending?.cancel()
+        if inside {
+            let w = DispatchWorkItem { [box, id, text, placement, align] in
+                guard let v = box.view, let win = v.window, win.isVisible else { return }
+                let r = win.convertToScreen(v.convert(v.bounds, to: nil))
+                TipWindow.shared.show(text, near: r, placement: placement, align: align, owner: id)
+            }
+            pending = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+        } else {
+            TipWindow.shared.hide(owner: id)
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background(TipAnchor(box: box))
+            .onHover { if external == nil { hoverChanged($0) } }
+            .onChange(of: external ?? false) { if external != nil { hoverChanged($0) } }
+            .onAppear { if external == true { hoverChanged(true) } }
+            .onDisappear { pending?.cancel(); TipWindow.shared.hide(owner: id) }
+    }
+}
+
+extension View {
+    /// Короткое пояснение, которое всплывает при наведении на значок
+    func tip(_ text: String, _ placement: TipPlacement = .above, align: HorizontalAlignment = .center) -> some View {
+        modifier(HoverTip(text: text, placement: placement, align: align))
+    }
+    /// То же, но наведение отслеживает сам значок (например, ручка перетаскивания)
+    func tip(_ text: String, _ placement: TipPlacement = .above, align: HorizontalAlignment = .center, hovering: Bool) -> some View {
+        modifier(HoverTip(text: text, placement: placement, align: align, external: hovering))
+    }
+}

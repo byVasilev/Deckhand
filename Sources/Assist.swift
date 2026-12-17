@@ -221,7 +221,7 @@ struct AwakeMenu: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(awake.isOn ? "Не засыпать: \(awake.status)" : "Не давать Mac уснуть (например, пока Claude Code выполняет долгую задачу)")
+        .tip(awake.isOn ? "Не засыпать: \(awake.status)" : "Не засыпать")
     }
 }
 
@@ -340,6 +340,6 @@ struct SettingsMenu: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Настройки: температура в строке меню, предупреждения о нагрузке")
+        .tip("Настройки")
     }
 }

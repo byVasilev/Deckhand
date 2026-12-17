@@ -426,7 +426,7 @@ struct DiskTab: View {
                     .help("Показывать и служебные данные программ из ~/Library. Удаляйте оттуда, только если уверены")
                 Spacer()
                 Button { store.scanFiles() } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Искать заново")
+                    .tip("Искать заново", .below, align: .trailing)
                     .disabled(store.scanningFiles)
             }
             .controlSize(.small)
@@ -508,7 +508,7 @@ struct DiskTab: View {
                     .font(.caption).bold()
                 Spacer()
                 Button { store.scanApps() } label: { Image(systemName: "arrow.clockwise") }
-                    .controlSize(.small).disabled(store.scanningApps).help("Посчитать заново")
+                    .controlSize(.small).disabled(store.scanningApps).tip("Посчитать заново", .below, align: .trailing)
             }
             if store.scanningApps && store.apps.isEmpty {
                 loading("Считаю размер программ… Это займёт до минуты")
@@ -596,7 +596,7 @@ struct FileRow: View {
                     RevealButton(url: file.url, highlighted: true)
                     Button { store.trash([file]) } label: { Image(systemName: "trash") }
                         .buttonStyle(.plain).foregroundStyle(Theme.red)
-                        .help("В Корзину")
+                        .tip("В Корзину", .left)
                 }
             }
             .frame(width: 44, alignment: .trailing)
@@ -623,7 +623,7 @@ struct RevealButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help("Показать в Finder: откроется папка, где лежит файл, и он будет выделен")
+        .tip("Показать в Finder", .left)
     }
 }
 

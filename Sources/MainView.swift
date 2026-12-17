@@ -98,7 +98,7 @@ struct MainView: View {
                 Label("Окошко на экране", systemImage: "rectangle.on.rectangle")
             }
             .toggleStyle(.button)
-            .help("Маленькое окошко поверх рабочего стола, можно перетаскивать и закреплять")
+            .tip("Окошко поверх рабочего стола", align: .leading)
 
             Menu {
                 Toggle("Нагрузка", isOn: $floatLoad)
@@ -109,7 +109,7 @@ struct MainView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("Какие блоки показывать в плавающем окошке")
+            .tip("Блоки окошка")
 
             AwakeMenu()
             SettingsMenu()
@@ -118,7 +118,7 @@ struct MainView: View {
             Button {
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
             } label: { Image(systemName: "chart.bar.xaxis") }
-            .help("Открыть Мониторинг системы")
+            .tip("Мониторинг системы", align: .trailing)
             Button("Выйти") { NSApp.terminate(nil) }
         }
         .controlSize(.small)

@@ -806,11 +806,11 @@ struct FloatingView: View {
             if temps.available {
                 Text(TempSensors.text(temps.cpu)).font(.caption.monospacedDigit()).bold()
                     .foregroundStyle(TempSensors.color(temps.cpu))
-                    .help("Температура процессора")
+                    .tip("Температура процессора", .below)
             }
             if awake.isOn {
                 Image(systemName: "cup.and.saucer.fill").font(.system(size: 10)).foregroundStyle(Theme.amber)
-                    .help("Не засыпать: \(awake.status)")
+                    .tip("Не засыпать: \(awake.status)", .below)
             }
             Spacer()
             Button { controller.setPinned(!controller.pinned) } label: {
@@ -820,13 +820,12 @@ struct FloatingView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(controller.pinned ? Theme.amber : Theme.secondary)
-            .help(controller.pinned
-                  ? "Закреплено на этом рабочем столе. Нажмите, чтобы окошко ездило за вами"
-                  : "Окошко ездит за вами по рабочим столам. Нажмите, чтобы закрепить здесь")
+            .tip(controller.pinned ? "Закреплено здесь · открепить" : "Закрепить на этом столе", .below, align: .trailing,
+                 hovering: TipTest.on)
             Button { FloatingController.shared.hide() } label: {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
             }
-            .buttonStyle(.plain).foregroundStyle(Theme.secondary).help("Скрыть окошко")
+            .buttonStyle(.plain).foregroundStyle(Theme.secondary).tip("Скрыть окошко", .below, align: .trailing)
         }
     }
 
@@ -865,7 +864,7 @@ struct FloatingView: View {
         VStack(alignment: .leading, spacing: 6) {
             blockTitle("Скриншоты", symbol: "camera.viewfinder") {
                 if !shots.items.isEmpty {
-                    FloatDragAll(urls: { shots.items.prefix(3).map(\.url) }, help: "Потяните, чтобы перетащить 3 последних снимка разом")
+                    FloatDragAll(urls: { shots.items.prefix(3).map(\.url) }, help: "Потяните — 3 последних снимка")
                 }
             }
             if shots.accessDenied {
@@ -885,9 +884,9 @@ struct FloatingView: View {
         VStack(alignment: .leading, spacing: 6) {
             blockTitle(shelf.items.isEmpty ? "Полка" : "Полка · \(shelf.items.count)", symbol: "tray.full") {
                 if !shelf.items.isEmpty {
-                    FloatDragAll(urls: { shelf.items }, help: "Потяните, чтобы перетащить всё с полки разом")
+                    FloatDragAll(urls: { shelf.items }, help: "Потяните — всё с полки")
                     Button { shelf.clear() } label: { Image(systemName: "trash").font(.system(size: 10)) }
-                        .buttonStyle(.plain).foregroundStyle(Theme.secondary).help("Очистить полку")
+                        .buttonStyle(.plain).foregroundStyle(Theme.secondary).tip("Очистить полку", align: .trailing)
                 }
             }
             ForEach(shelf.items.prefix(4), id: \.self) { url in
@@ -930,7 +929,7 @@ struct FloatDragAll: View {
             .foregroundStyle(hover ? Theme.blue : Theme.secondary)
             .frame(width: 18, height: 16)
             .fileDrag(urls: urls, onClick: { FileActions.copy(urls()) }, onHover: { hover = $0 })
-            .help(help)
+            .tip(help, align: .trailing, hovering: hover)
     }
 }
 
@@ -1133,9 +1132,14 @@ struct DeckhandApp: App {
                 Task { @MainActor in
                     for item in ScreenshotStore.shared.items.prefix(3) { _ = await Thumbs.shared.thumbnail(item.url) }
                     FloatingController.shared.monitor = m
+                    TipTest.on = CommandLine.arguments.contains("--tip")
                     FloatingController.shared.show()
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     FloatingController.shared.debugCapture(to: out)
+                    if TipTest.on {
+                        print("tip frame:", TipWindow.shared.lastFrame, "owner:", TipWindow.shared.owner != nil)
+                        TipWindow.shared.capture(to: out + ".tip.png")
+                    }
                     // Главное окно на вкладке «Скриншоты» — тоже настоящим AppKit-рендером
                     let saved = UserDefaults.standard.string(forKey: "mainTab")
                     UserDefaults.standard.set(MainTab.shots.rawValue, forKey: "mainTab")

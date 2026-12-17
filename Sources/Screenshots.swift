@@ -184,7 +184,7 @@ struct ScreenshotsTab: View {
                 }
                 Spacer()
                 Button { NSWorkspace.shared.open(store.folder) } label: { Image(systemName: "folder") }
-                    .help("Открыть папку со снимками")
+                    .tip("Открыть папку", .below, align: .trailing)
             }
 
             if store.accessDenied {
