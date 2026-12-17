@@ -733,6 +733,8 @@ struct FloatingView: View {
     @AppStorage(FloatBlocks.shelfKey) private var showShelf = true
 
     static let width: CGFloat = 250
+    /// Ширина плитки снимка: (250 − отступы 24 − промежутки 12) / 3
+    static let tileWidth: CGFloat = (width - 24 - 12) / 3
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -759,7 +761,7 @@ struct FloatingView: View {
             Divider()
             Button("Скрыть окошко") { FloatingController.shared.hide() }
         }
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
         .background(GeometryReader { Color.clear.preference(key: FloatSizeKey.self, value: $0.size) })
         .onPreferenceChange(FloatSizeKey.self) { size in
             Task { @MainActor in FloatingController.shared.fit(size) }
@@ -835,7 +837,7 @@ struct FloatingView: View {
                 Text("Сделайте снимок (⇧⌘4), он появится здесь").font(.caption2).foregroundStyle(Theme.secondary)
             } else {
                 HStack(spacing: 6) {
-                    ForEach(shots.items.prefix(3)) { ShotTile(item: $0, height: 50, showCaption: false) }
+                    ForEach(shots.items.prefix(3)) { ShotTile(item: $0, height: 54, width: Self.tileWidth, showCaption: false) }
                 }
             }
         }
@@ -935,11 +937,13 @@ final class FloatingController: ObservableObject {
             p.level = .floating
             p.isMovableByWindowBackground = true
             p.hidesOnDeactivate = false
-            if !p.setFrameUsingName("HeatWatchFloating"), let screen = NSScreen.main {
-                let f = screen.visibleFrame
-                p.setFrameTopLeftPoint(NSPoint(x: f.maxX - host.frame.width - 20, y: f.maxY - 20))
+            // Запоминаем верхний левый угол сами: высота окошка меняется, а верх должен стоять на месте
+            p.setFrameTopLeftPoint(savedTopLeft() ?? defaultTopLeft(width: FloatingView.width))
+            NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak p] _ in
+                guard let p else { return }
+                UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: p.frame.minX, y: p.frame.maxY)), forKey: "floatTopLeft")
             }
-            p.setFrameAutosaveName("HeatWatchFloating")
+            UserDefaults.standard.removeObject(forKey: "NSWindow Frame HeatWatchFloating")  // старый способ, сбивал положение
             panel = p
             applyBehavior()
         }
@@ -955,6 +959,28 @@ final class FloatingController: ObservableObject {
     }
 
     func toggle() { isVisible ? hide() : show() }
+
+    /// Для проверки: снимок настоящего окна (как его рисует AppKit)
+    func debugCapture(to path: String) {
+        guard let p = panel, let v = p.contentView else { return }
+        print("panel frame:", p.frame, "content:", v.frame, "fitting:", v.fittingSize)
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+
+    private func defaultTopLeft(width: CGFloat) -> NSPoint {
+        let f = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        return NSPoint(x: f.maxX - width - 20, y: f.maxY - 20)
+    }
+
+    /// Сохранённый угол, если он всё ещё на каком-нибудь экране (иначе вернём окошко в угол)
+    private func savedTopLeft() -> NSPoint? {
+        guard let str = UserDefaults.standard.string(forKey: "floatTopLeft") else { return nil }
+        let pt = NSPointFromString(str)
+        let probe = NSPoint(x: pt.x + 40, y: pt.y - 20)   // точка внутри заголовка окошка
+        return NSScreen.screens.contains { $0.visibleFrame.contains(probe) } ? pt : nil
+    }
 
     /// Подгоняем окно под содержимое, сохраняя положение верхнего края
     func fit(_ size: CGSize) {
@@ -1011,6 +1037,34 @@ struct HeatWatchApp: App {
             }
             print("-- explanations")
             for a in m.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(8) { print("•", a.name, "→", explain(a)) }
+            if let i = CommandLine.arguments.firstIndex(of: "--panel-test"), i + 1 < CommandLine.arguments.count {
+                let out = CommandLine.arguments[i + 1]
+                Task { @MainActor in
+                    for item in ScreenshotStore.shared.items.prefix(3) { _ = await Thumbs.shared.thumbnail(item.url) }
+                    FloatingController.shared.monitor = m
+                    FloatingController.shared.show()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    FloatingController.shared.debugCapture(to: out)
+                    // Главное окно на вкладке «Скриншоты» — тоже настоящим AppKit-рендером
+                    let saved = UserDefaults.standard.string(forKey: "mainTab")
+                    UserDefaults.standard.set(MainTab.shots.rawValue, forKey: "mainTab")
+                    for item in ScreenshotStore.shared.items.prefix(12) { _ = await Thumbs.shared.thumbnail(item.url) }
+                    let host = NSHostingView(rootView: MainView(monitor: m))
+                    host.setFrameSize(host.fittingSize)
+                    let w = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    w.contentView = host
+                    w.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+                    w.orderFrontRegardless()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                        host.cacheDisplay(in: host.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out + ".main.png"))
+                    }
+                    UserDefaults.standard.set(saved ?? "load", forKey: "mainTab")
+                    exit(0)
+                }
+                return
+            }
             if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
                 Snapshot.on = true
                 let savedTab = UserDefaults.standard.string(forKey: "mainTab")

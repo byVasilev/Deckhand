@@ -134,14 +134,15 @@ final class ScreenshotStore: ObservableObject {
 struct ShotTile: View {
     let item: ShotItem
     var height: CGFloat = 86
+    var width: CGFloat? = nil
     var showCaption = true
     @State private var hover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             ThumbView(url: item.url)
-                .frame(height: height)
-                .frame(maxWidth: .infinity)
+                .frame(width: width, height: height)
+                .frame(maxWidth: width == nil ? .infinity : width)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(alignment: .bottomLeading) {
                     if item.isVideo {

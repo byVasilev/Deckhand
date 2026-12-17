@@ -135,15 +135,21 @@ struct ThumbView: View {
     @State private var image: NSImage?
 
     var body: some View {
-        ZStack {
-            Theme.card
-            if let image {
-                Image(nsImage: image).resizable().aspectRatio(contentMode: contentMode)
-            } else {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().scaledToFit().padding(10)
+        // Основа — «пустой» прямоугольник: миниатюра занимает ровно предложенное место
+        // и не навязывает раскладке размер картинки в пикселях.
+        Rectangle().fill(Theme.card)
+            .overlay {
+                if let image {
+                    // Очень длинные или узкие снимки показываем целиком, иначе видна только середина
+                    let ratio = image.size.width / max(1, image.size.height)
+                    let mode: ContentMode = (ratio > 2.6 || ratio < 0.4) ? .fit : contentMode
+                    Image(nsImage: image).resizable().aspectRatio(contentMode: mode)
+                } else {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().scaledToFit().padding(10)
+                }
             }
-        }
-        .task(id: url) { image = await Thumbs.shared.thumbnail(url) }
+            .clipped()
+            .task(id: url) { image = await Thumbs.shared.thumbnail(url) }
     }
 }
 
