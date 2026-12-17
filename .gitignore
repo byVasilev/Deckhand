@@ -1,0 +1,5 @@
+HeatWatch.app/
+build/
+*.zip
+.DS_Store
+icon/AppIcon.iconset/

@@ -1,0 +1,943 @@
+// HeatWatch — показывает в строке меню, какие программы сильнее всего грузят Mac.
+import SwiftUI
+import AppKit
+import Darwin
+
+// MARK: - Сбор данных
+
+struct ProcSample {
+    let pid: pid_t
+    let ppid: pid_t
+    let rssKB: Int
+    let cpuSeconds: Double
+    let path: String
+}
+
+struct AppUsage: Identifiable {
+    let id: String          // ключ группы
+    let name: String
+    let icon: NSImage?
+    let cpu: Double         // % одного ядра (100% = одно ядро полностью)
+    let memoryBytes: Int
+    let processCount: Int
+    let mainPID: pid_t
+    let pids: [pid_t]
+    let isGUI: Bool
+    let isSystem: Bool
+    var canQuit: Bool { !isSystem && mainPID != getpid() }
+}
+
+enum Level {
+    case low, high, critical
+    init(cpu: Double) { self = cpu >= 80 ? .critical : cpu >= 30 ? .high : .low }
+    var color: Color {
+        switch self { case .low: return Theme.green; case .high: return Theme.amber; case .critical: return Theme.red }
+    }
+    var title: String {
+        switch self { case .low: return "норма"; case .high: return "много"; case .critical: return "критично" }
+    }
+}
+
+/// Системные процессы macOS не даём завершать.
+private func isSystemPath(_ path: String) -> Bool {
+    let prefixes = ["/System/", "/usr/", "/sbin/", "/bin/", "/Library/Apple/", "/private/", "kernel_task"]
+    return path.isEmpty || prefixes.contains { path.hasPrefix($0) }
+}
+
+/// macOS умеет говорить, какая программа "ответственна" за процесс (так делает Мониторинг системы).
+private typealias RespFn = @convention(c) (pid_t) -> pid_t
+private let responsibleFn: RespFn? = {
+    guard let h = dlopen(nil, RTLD_NOW),
+          let s = dlsym(h, "responsibility_get_pid_responsible_for_pid") else { return nil }
+    return unsafeBitCast(s, to: RespFn.self)
+}()
+
+private func responsiblePID(_ pid: pid_t) -> pid_t {
+    guard let f = responsibleFn else { return pid }
+    let r = f(pid)
+    return r > 0 ? r : pid
+}
+
+/// Физическая память так, как её считает Мониторинг системы (phys_footprint). Доступна для процессов пользователя.
+private func footprint(_ pid: pid_t) -> Int? {
+    var info = rusage_info_v4()
+    let ok = withUnsafeMutablePointer(to: &info) { p -> Int32 in
+        p.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+        }
+    }
+    return ok == 0 ? Int(info.ri_phys_footprint) : nil
+}
+
+private func parseCPUTime(_ s: Substring) -> Double {
+    // форматы: "MM:SS.ss", "HH:MM:SS.ss", "D-HH:MM:SS"
+    var total = 0.0
+    var str = String(s)
+    if let dash = str.firstIndex(of: "-") {
+        total += (Double(str[..<dash]) ?? 0) * 86400
+        str = String(str[str.index(after: dash)...])
+    }
+    for part in str.split(separator: ":") {
+        total = total * 60 + (Double(part) ?? 0)
+    }
+    return total
+}
+
+private func readProcesses() -> [ProcSample] {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/bin/ps")
+    task.arguments = ["-axo", "pid=,ppid=,rss=,cputime=,comm="]
+    let pipe = Pipe()
+    task.standardOutput = pipe
+    task.standardError = FileHandle.nullDevice
+    do { try task.run() } catch { return [] }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard let text = String(data: data, encoding: .utf8) else { return [] }
+
+    var result: [ProcSample] = []
+    for line in text.split(separator: "\n") {
+        let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+        guard parts.count == 5, let pid = pid_t(parts[0]), let ppid = pid_t(parts[1]),
+              let rss = Int(parts[2]) else { continue }
+        result.append(ProcSample(pid: pid, ppid: ppid, rssKB: rss, cpuSeconds: parseCPUTime(parts[3]),
+                                 path: String(parts[4]).trimmingCharacters(in: .whitespaces)))
+    }
+    return result
+}
+
+/// Имя группы по пути: первая ".app" в пути, иначе имя исполняемого файла.
+private func groupInfo(forPath path: String) -> (key: String, name: String, bundlePath: String?) {
+    if let r = path.range(of: ".app/") ?? (path.hasSuffix(".app") ? path.range(of: ".app") : nil) {
+        let bundlePath = String(path[..<r.upperBound]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let full = bundlePath.hasPrefix("/") ? bundlePath : "/" + bundlePath
+        let name = (full as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
+        return (full, name, full)
+    }
+    let name = (path as NSString).lastPathComponent
+    return (path, name.isEmpty ? path : name, nil)
+}
+
+enum Heat: String {
+    case nominal, fair, serious, critical
+    init(_ s: ProcessInfo.ThermalState) {
+        switch s {
+        case .nominal: self = .nominal
+        case .fair: self = .fair
+        case .serious: self = .serious
+        case .critical: self = .critical
+        @unknown default: self = .nominal
+        }
+    }
+    var title: String {
+        switch self {
+        case .nominal: return "Температура в норме"
+        case .fair: return "Тёплый"
+        case .serious: return "Горячий: процессор замедляется"
+        case .critical: return "Перегрев!"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .nominal: return Theme.green
+        case .fair: return Theme.amber
+        case .serious: return Theme.amber
+        case .critical: return Theme.red
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .nominal: return "thermometer.low"
+        case .fair: return "thermometer.medium"
+        case .serious, .critical: return "thermometer.high"
+        }
+    }
+}
+
+@MainActor
+final class Monitor: ObservableObject {
+    @Published var apps: [AppUsage] = []
+    @Published var heat: Heat = Heat(ProcessInfo.processInfo.thermalState)
+    @Published var totalCPU: Double = 0
+    @Published var usedMemory: Int = 0
+    let totalMemory = Int(ProcessInfo.processInfo.physicalMemory)
+    private var floatingStarted = false
+    let cores = ProcessInfo.processInfo.activeProcessorCount
+
+    private var lastCPU: [pid_t: Double] = [:]
+    private var lastTime: Date?
+    private var timer: Timer?
+    private let iconCache = NSCache<NSString, NSImage>()
+
+    init() {
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.heat = Heat(ProcessInfo.processInfo.thermalState) }
+        }
+    }
+
+    func refresh() {
+        Task.detached(priority: .utility) {
+            let procs = readProcesses()
+            let fps = procs.map { footprint($0.pid) }
+            let resp = procs.map { responsiblePID($0.pid) }
+            await MainActor.run { self.aggregate(procs, fps, resp) }
+        }
+    }
+
+    private func aggregate(_ procs: [ProcSample], _ fps: [Int?], _ resp: [pid_t]) {
+        let now = Date()
+        let dt = lastTime.map { now.timeIntervalSince($0) } ?? 0
+        let pathByPID = Dictionary(procs.map { ($0.pid, $0.path) }, uniquingKeysWith: { a, _ in a })
+
+        struct Acc { var name: String; var bundle: String?; var ownerPath: String; var cpu = 0.0; var mem = 0; var count = 0; var mainPID: pid_t; var pids: [pid_t] = [] }
+        var groups: [String: Acc] = [:]
+        var newCPU: [pid_t: Double] = [:]
+        var total = 0.0
+
+        for (i, p) in procs.enumerated() {
+            newCPU[p.pid] = p.cpuSeconds
+            var cpu = 0.0
+            if dt > 0.5, let prev = lastCPU[p.pid] {
+                cpu = max(0, (p.cpuSeconds - prev) / dt * 100)
+            }
+            total += cpu
+            let mem = fps[i] ?? p.rssKB * 1024
+
+            let owner = resp[i]
+            let ownerPath = pathByPID[owner] ?? p.path
+            var g = groupInfo(forPath: ownerPath)
+            // Если владелец не .app, но сам процесс внутри .app — группируем по .app процесса
+            if g.bundlePath == nil { let own = groupInfo(forPath: p.path); if own.bundlePath != nil { g = own } }
+            // Процесс без полного пути (например, adb): подписываем, какая программа его запустила
+            if g.bundlePath == nil, !p.path.hasPrefix("/"), p.ppid > 1, let pp = pathByPID[p.ppid] {
+                let parent = groupInfo(forPath: pp)
+                if parent.bundlePath != nil {
+                    g = (g.key + "@" + parent.key, "\(g.name) (\(parent.name))", nil)
+                }
+            }
+            if p.pid == 0 { g = ("kernel_task", "kernel_task (система)", nil) }
+            let usedOwner = g.bundlePath == nil || ownerPath.hasPrefix(g.key)
+            let mainPath = p.pid == 0 ? "kernel_task" : (usedOwner ? ownerPath : p.path)
+
+            var acc = groups[g.key] ?? Acc(name: g.name, bundle: g.bundlePath, ownerPath: mainPath,
+                                           mainPID: usedOwner ? owner : p.pid)
+            if p.pid != owner, groups[g.key] == nil, !usedOwner { acc.mainPID = p.pid }
+            acc.pids.append(p.pid)
+            acc.cpu += cpu
+            acc.mem += mem
+            acc.count += 1
+            groups[g.key] = acc
+        }
+        lastCPU = newCPU
+        lastTime = now
+        totalCPU = total
+        usedMemory = Self.systemUsedMemory()
+
+        let running = NSWorkspace.shared.runningApplications
+        apps = groups.map { key, a in
+            let runningApp = a.bundle.flatMap { b in running.first { $0.bundleURL?.path == b } }
+            return AppUsage(id: key,
+                            name: runningApp?.localizedName ?? a.name,
+                            icon: icon(for: a.bundle, fallback: a.name),
+                            cpu: a.cpu, memoryBytes: a.mem, processCount: a.count,
+                            mainPID: runningApp?.processIdentifier ?? a.mainPID,
+                            pids: a.pids,
+                            isGUI: runningApp != nil,
+                            isSystem: isSystemPath(a.bundle ?? a.ownerPath))
+        }
+        heat = Heat(ProcessInfo.processInfo.thermalState)
+        if !floatingStarted && !CommandLine.arguments.contains("--dump") {
+            floatingStarted = true
+            FloatingController.shared.monitor = self
+            if UserDefaults.standard.object(forKey: "floatingVisible") as? Bool ?? true {
+                FloatingController.shared.show()
+            }
+        }
+    }
+
+    private func icon(for bundle: String?, fallback: String) -> NSImage? {
+        guard let bundle else { return nil }
+        if let c = iconCache.object(forKey: bundle as NSString) { return c }
+        let img = NSWorkspace.shared.icon(forFile: bundle)
+        img.size = NSSize(width: 18, height: 18)
+        iconCache.setObject(img, forKey: bundle as NSString)
+        return img
+    }
+
+    private static func systemUsedMemory() -> Int {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let r = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard r == KERN_SUCCESS else { return 0 }
+        let page = Int(vm_kernel_page_size)
+        // как "Использовано памяти" в Мониторинге: app + wired + compressed
+        let app = Int(stats.internal_page_count) - Int(stats.purgeable_count)
+        return (app + Int(stats.wire_count) + Int(stats.compressor_page_count)) * page
+    }
+
+    /// Мягко: как Cmd+Q у программы или обычный сигнал завершения для фонового процесса.
+    func quit(_ app: AppUsage, force: Bool) {
+        if app.isGUI, let ra = NSRunningApplication(processIdentifier: app.mainPID) {
+            if force { ra.forceTerminate() } else { ra.terminate() }
+        }
+        if force || !app.isGUI {
+            for pid in app.pids where pid > 1 && pid != getpid() { kill(pid, force ? SIGKILL : SIGTERM) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
+    }
+
+    func confirmQuit(_ app: AppUsage) {
+        let alert = NSAlert()
+        alert.messageText = "Завершить «\(app.name)»?"
+        var info = String(format: "Сейчас: процессор %.0f%%, память %@.", app.cpu, formatBytes(app.memoryBytes))
+        if app.processCount > 1 { info += " Процессов в группе: \(app.processCount)." }
+        info += app.isGUI ? "\n\nНесохранённые данные в этой программе могут пропасть."
+                          : "\n\nЭто фоновый процесс. Программа, которая его запустила, может перестать работать как надо."
+        alert.informativeText = info
+        alert.alertStyle = app.cpu >= 80 ? .critical : .warning
+        if let icon = app.icon { let big = icon.copy() as! NSImage; big.size = NSSize(width: 64, height: 64); alert.icon = big }
+        alert.addButton(withTitle: "Завершить")
+        alert.addButton(withTitle: "Отмена")
+        alert.addButton(withTitle: "Завершить принудительно")
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: quit(app, force: false)
+        case .alertThirdButtonReturn: quit(app, force: true)
+        default: break
+        }
+    }
+}
+
+// MARK: - Пояснения к процессам
+
+private let knownProcesses: [(match: String, text: String)] = [
+    ("kernel_task", "Ядро macOS. Если оно «ест» много процессора, это часто значит, что Mac специально притормаживает себя, чтобы остыть. Это следствие нагрева, а не причина."),
+    ("WindowServer", "Рисует всё, что на экране: окна, анимации, прозрачность, курсор. Нагрузка растёт от множества открытых окон, видео, внешнего монитора и живых обоев."),
+    ("logd", "Системный журнал. Записывает сообщения от всех программ. Если грузит сильно, какая-то программа пишет слишком много сообщений."),
+    ("legacyScreenSaver", "Заставка и живые (анимированные) обои. Может заметно грузить Mac, если стоят видеообои."),
+    ("corespeechd", "Слушает фразу «Привет, Siri» и распознаёт речь."),
+    ("mds", "Spotlight: индексирует файлы для поиска. После установки программ или копирования файлов может грузить Mac какое-то время."),
+    ("mdworker", "Spotlight: читает файлы для индекса поиска. Обычно затихает сам."),
+    ("corespotlightd", "Spotlight: индексирует содержимое программ (почта, заметки) для поиска."),
+    ("coreaudiod", "Звук: воспроизведение, микрофон, наушники."),
+    ("launchd", "Самый первый процесс macOS. Запускает и следит за всеми остальными."),
+    ("launchservicesd", "Помнит, какие программы установлены и какой программой открывать какие файлы."),
+    ("tccd", "Следит за разрешениями: доступ программ к камере, микрофону, файлам."),
+    ("loginwindow", "Ваш сеанс входа в систему: экран входа, блокировка, выход."),
+    ("Пункт управления", "Пункт управления в строке меню: Wi-Fi, звук, яркость."),
+    ("ControlCenter", "Пункт управления в строке меню: Wi-Fi, звук, яркость."),
+    ("AppleBCMWLAN", "Драйвер Wi-Fi."),
+    ("airportd", "Управление Wi-Fi."),
+    ("bluetoothd", "Bluetooth: наушники, мышь, клавиатура."),
+    ("photoanalysisd", "Фото: распознаёт лица и предметы на снимках. Работает, когда Mac простаивает."),
+    ("photolibraryd", "Фото: обслуживает медиатеку."),
+    ("backupd", "Time Machine: резервное копирование."),
+    ("cloudd", "iCloud: синхронизация данных."),
+    ("bird", "iCloud Drive: синхронизация файлов."),
+    ("fileproviderd", "Синхронизация облачных папок (iCloud Drive, Google Drive, Dropbox)."),
+    ("nsurlsessiond", "Фоновые загрузки: обновления, iCloud, App Store."),
+    ("softwareupdated", "Проверка и загрузка обновлений macOS."),
+    ("syspolicyd", "Проверка безопасности программ перед запуском."),
+    ("trustd", "Проверка сертификатов (безопасность сайтов и программ)."),
+    ("XprotectService", "Встроенный антивирус macOS."),
+    ("PerfPowerServices", "Учёт расхода энергии и батареи."),
+    ("powerd", "Управление питанием и сном."),
+    ("Dock", "Док, Launchpad и переключение рабочих столов."),
+    ("Finder", "Finder: файлы, папки, рабочий стол."),
+    ("SystemUIServer", "Значки в строке меню."),
+    ("NotificationCenter", "Уведомления и виджеты."),
+    ("WallpaperAgent", "Обои рабочего стола."),
+    ("distnoted", "Передаёт системные сообщения между программами."),
+    ("cfprefsd", "Хранит настройки программ."),
+    ("adb", "Android Debug Bridge: связь с Android-эмулятором или телефоном. Иногда «зависает» в цикле и грузит процессор впустую. Обычно его можно смело завершить."),
+    ("claude", "Claude Code: ассистент в терминале или приложении Claude."),
+    ("HeatWatch", "Это приложение. Оно само почти ничего не потребляет."),
+]
+
+func explain(_ app: AppUsage) -> String {
+    let n = app.name
+    var text: String
+    if let k = knownProcesses.first(where: { n == $0.match || n.hasPrefix($0.match + " ") || n.hasPrefix($0.match + "_")
+                                             || (n.contains(".") && n.hasSuffix($0.match)) }) {
+        text = k.text
+    } else if app.isSystem {
+        text = "Системная служба macOS. Нужна системе для работы."
+    } else if app.isGUI {
+        text = "Программа, которую вы запустили."
+    } else {
+        text = "Фоновый процесс, его запустила программа или установленная утилита."
+    }
+    if app.processCount > 1 {
+        text += app.isGUI ? " Процессов: \(app.processCount). Это вкладки, расширения и помощники программы, они посчитаны вместе."
+                          : " Процессов в группе: \(app.processCount)."
+    }
+    text += app.isSystem ? " 🔒 Системный: закрыть нельзя." : (app.canQuit ? " Можно завершить крестиком справа." : "")
+    return text
+}
+
+// MARK: - Интерфейс
+
+/// Тёмная графитовая палитра
+enum Theme {
+    static func hex(_ v: UInt32, _ a: Double = 1) -> Color {
+        Color(.sRGB, red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255,
+              blue: Double(v & 0xFF) / 255, opacity: a)
+    }
+    static let background = hex(0x1C1D20)
+    static let card       = hex(0x26282C)
+    static let cardHover  = hex(0x313339)
+    static let stroke     = hex(0x3A3D43)
+    static let track      = hex(0x34363B)
+    static let text       = hex(0xE8E9EB)
+    static let secondary  = hex(0x9A9DA3)
+    static let green      = hex(0x5FD38D)
+    static let amber      = hex(0xF5B041)
+    static let red        = hex(0xFF6B6B)
+    static let blue       = hex(0x6AAEFF)
+}
+
+func formatBytes(_ b: Int) -> String {
+    let gb = Double(b) / 1_073_741_824
+    if gb >= 1 { return String(format: "%.1f ГБ", gb) }
+    return String(format: "%.0f МБ", Double(b) / 1_048_576)
+}
+
+enum SortMode: String, CaseIterable {
+    case cpu = "Нагрузка (нагрев)", memory = "Память"
+    var symbol: String { self == .cpu ? "flame" : "memorychip" }
+}
+
+struct Bar: View {
+    let fraction: Double
+    let color: Color
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.track)
+                Capsule().fill(LinearGradient(colors: [color.opacity(0.65), color],
+                                              startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(3, geo.size.width * min(1, max(0, fraction))))
+            }
+        }
+        .frame(height: 6)
+        .animation(.easeOut(duration: 0.4), value: fraction)
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var monitor: Monitor
+    @State private var sort: SortMode = .cpu
+    @State private var hovered: String?
+    @State private var showSystem = true
+    @State private var floating = FloatingController.shared.isVisible
+
+    @State private var order: [String] = []
+    @State private var tick = 0
+    @State private var listHovered = false
+    static let rowCount = 12
+
+    /// Свежий порядок по выбранной сортировке
+    func computeOrder() -> [String] {
+        let base = showSystem ? monitor.apps : monitor.apps.filter { !$0.isSystem }
+        let list = sort == .cpu ? base.sorted { ($0.cpu, $0.memoryBytes) > ($1.cpu, $1.memoryBytes) }
+                                : base.sorted { $0.memoryBytes > $1.memoryBytes }
+        return list.prefix(Self.rowCount).map(\.id)
+    }
+
+    /// Порядок обновляется раз в 12 секунд с плавной анимацией, цифры — каждые 2 секунды
+    var sorted: [AppUsage] {
+        let byID = Dictionary(monitor.apps.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let ids = order.isEmpty ? computeOrder() : order
+        return ids.compactMap { byID[$0] }
+    }
+
+    func reorder() {
+        withAnimation(.easeInOut(duration: 0.35)) { order = computeOrder() }
+    }
+
+    var hoveredApp: AppUsage? { hovered.flatMap { id in monitor.apps.first { $0.id == id } } }
+
+    var topCulprit: AppUsage? {
+        guard let t = monitor.apps.max(by: { $0.cpu < $1.cpu }), t.cpu >= 50 else { return nil }
+        return t
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            heatCard
+            if let t = topCulprit { culpritCard(t) } else { calmCard }
+            gauges
+            Picker("", selection: $sort) {
+                ForEach(SortMode.allCases, id: \.self) { Label($0.rawValue, systemImage: $0.symbol).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+
+            VStack(spacing: 0) {
+                ForEach(sorted) { app in row(app) }
+                Spacer(minLength: 0)
+            }
+            .padding(4)
+            .frame(height: CGFloat(Self.rowCount) * 41 + 8, alignment: .top)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Theme.card))
+            .onHover { inside in
+                listHovered = inside
+                if !inside { hovered = nil }
+            }
+
+            infoPanel
+
+            Rectangle().fill(Theme.stroke).frame(height: 1)
+            HStack {
+                Toggle("Системные", isOn: $showSystem).toggleStyle(.checkbox)
+                Spacer()
+                Toggle(isOn: Binding(get: { floating }, set: { $0 ? FloatingController.shared.show()
+                                                                  : FloatingController.shared.hide() })) {
+                    Label("Окошко на экране", systemImage: "rectangle.on.rectangle")
+                }
+                .toggleStyle(.button)
+                .help("Маленькое окошко поверх рабочего стола, можно перетаскивать")
+                Button {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+                } label: { Image(systemName: "chart.bar.xaxis") }
+                .help("Открыть Мониторинг системы")
+                Button("Выйти") { NSApp.terminate(nil) }
+            }
+            .controlSize(.small)
+        }
+        .padding(14)
+        .frame(width: 420)
+        .foregroundStyle(Theme.text)
+        .background(Theme.background)
+        .preferredColorScheme(.dark)
+        .tint(Theme.blue)
+        .onReceive(monitor.$apps) { _ in
+            tick += 1
+            // Данные обновляются каждые 2 с, а порядок строк — раз в 12 с (каждый 6-й тик).
+            // Пока курсор над списком, строки не двигаются, чтобы можно было прочитать пояснение.
+            if order.isEmpty || (!listHovered && tick % 6 == 0) { reorder() }
+        }
+        .onChange(of: sort) { _ in reorder() }
+        .onChange(of: showSystem) { _ in reorder() }
+        .onAppear {
+            reorder()
+            floating = FloatingController.shared.isVisible
+            FloatingController.shared.onChange = { floating = $0 }
+        }
+    }
+
+    var heatCard: some View {
+        HStack(spacing: 10) {
+            Image(systemName: monitor.heat.symbol)
+                .font(.title2).foregroundStyle(monitor.heat.color)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(monitor.heat.color.opacity(0.18)))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(monitor.heat.title).font(.headline)
+                Text(heatHint).font(.caption).foregroundStyle(Theme.secondary)
+            }
+            Spacer()
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12).fill(monitor.heat.color.opacity(0.10)))
+    }
+
+    var heatHint: String {
+        switch monitor.heat {
+        case .nominal: return "Тепловое состояние по данным macOS"
+        case .fair: return "Mac нагрелся, но работает на полной скорости"
+        case .serious: return "macOS снижает скорость, чтобы остудить Mac"
+        case .critical: return "Сильный перегрев: закройте тяжёлые программы"
+        }
+    }
+
+    var calmCard: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ничего не грузит процессор сильно").font(.callout).bold()
+                Text("Тяжёлые программы появятся здесь").font(.caption).foregroundStyle(Theme.secondary)
+            }
+            Spacer()
+        }
+        .padding(10)
+        .frame(height: 58)
+        .background(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.stroke))
+    }
+
+    func culpritCard(_ t: AppUsage) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Больше всех грузит: \(t.name)").font(.callout).bold().lineLimit(1)
+                Text(String(format: "%.0f%% процессора (≈ %.1f ядра)", t.cpu, t.cpu / 100))
+                    .font(.caption).foregroundStyle(Theme.secondary)
+            }
+            Spacer()
+            if t.canQuit {
+                Button("Завершить") { monitor.confirmQuit(t) }
+                    .controlSize(.small).tint(Theme.red).buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(10)
+        .frame(height: 58)
+        .help(explain(t))
+        .background(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.amber.opacity(0.5)))
+    }
+
+    var gauges: some View {
+        let cpuFrac = monitor.totalCPU / Double(monitor.cores * 100)
+        let memFrac = Double(monitor.usedMemory) / Double(max(1, monitor.totalMemory))
+        return HStack(spacing: 12) {
+            gauge("Процессор", value: String(format: "%.0f%%", cpuFrac * 100),
+                  sub: "\(monitor.cores) ядер", frac: cpuFrac,
+                  color: cpuFrac > 0.6 ? Theme.red : cpuFrac > 0.3 ? Theme.amber : Theme.green)
+            gauge("Память", value: formatBytes(monitor.usedMemory),
+                  sub: "из \(formatBytes(monitor.totalMemory))", frac: memFrac,
+                  color: memFrac > 0.85 ? Theme.red : memFrac > 0.7 ? Theme.amber : Theme.blue)
+        }
+    }
+
+    func gauge(_ title: String, value: String, sub: String, frac: Double, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).font(.caption).foregroundStyle(Theme.secondary)
+                Spacer()
+                Text(sub).font(.caption2).foregroundStyle(Theme.secondary)
+            }
+            Text(value).font(.title3.monospacedDigit()).bold()
+            Bar(fraction: frac, color: color)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.card))
+    }
+
+    /// Пояснение к строке под курсором. Высота постоянная, чтобы окно не прыгало.
+    var infoPanel: some View {
+        Group {
+            if let app = hoveredApp {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: app.isSystem ? "lock.fill" : "info.circle.fill")
+                        .foregroundStyle(app.isSystem ? Theme.secondary : Theme.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(app.name).font(.caption).bold()
+                        Text(explain(app)).font(.caption).foregroundStyle(Theme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    legend
+                    Text("Наведите на строку, чтобы узнать, что это за процесс. Пока курсор над списком, строки стоят на месте.")
+                        .font(.caption2).foregroundStyle(Theme.secondary)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 86, maxHeight: 86, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.card))
+    }
+
+    var legend: some View {
+        HStack(spacing: 12) {
+            ForEach([Level.low, .high, .critical], id: \.title) { l in
+                HStack(spacing: 4) {
+                    Circle().fill(l.color).frame(width: 7, height: 7)
+                    Text(l.title)
+                }
+            }
+            Spacer()
+            Text("100% = одно ядро").foregroundStyle(Theme.secondary)
+        }
+        .font(.caption2)
+    }
+
+    func row(_ app: AppUsage) -> some View {
+        let level = Level(cpu: app.cpu)
+        let isHover = hovered == app.id
+        let frac: Double = sort == .cpu
+            ? app.cpu / 100
+            : Double(app.memoryBytes) / Double(max(1, sorted.first?.memoryBytes ?? 1))
+        let barColor: Color = sort == .cpu ? level.color : Theme.blue
+
+        return HStack(spacing: 8) {
+            Group {
+                if let icon = app.icon { Image(nsImage: icon).resizable() }
+                else {
+                    Image(systemName: app.isSystem ? "gearshape.fill" : "terminal")
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
+            .frame(width: 20, height: 20)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(app.name).lineLimit(1).truncationMode(.middle)
+                    if app.processCount > 1 {
+                        Text("\(app.processCount)")
+                            .font(.caption2).foregroundStyle(Theme.secondary)
+                            .padding(.horizontal, 4)
+                            .background(Capsule().fill(Theme.track))
+                            .help("Процессов в группе: \(app.processCount)")
+                    }
+                    if app.isSystem {
+                        Image(systemName: "lock.fill").font(.system(size: 8)).foregroundStyle(Theme.secondary)
+                            .help("Системный процесс macOS: завершать нельзя")
+                    }
+                    Spacer(minLength: 4)
+                }
+                Bar(fraction: frac, color: barColor)
+            }
+
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(String(format: "%.0f%%", app.cpu))
+                    .font(.callout.monospacedDigit()).bold()
+                    .foregroundStyle(level == .low ? Theme.text : level.color)
+                Text(formatBytes(app.memoryBytes))
+                    .font(.caption.monospacedDigit()).foregroundStyle(Theme.secondary)
+            }
+            .frame(width: 64, alignment: .trailing)
+
+            ZStack {
+                if app.canQuit && isHover {
+                    Button { monitor.confirmQuit(app) } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 15))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.red)
+                    .help("Завершить \(app.name)")
+                }
+            }
+            .frame(width: 18)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 41)
+        .background(RoundedRectangle(cornerRadius: 8).fill(isHover ? Theme.cardHover : .clear))
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 ? app.id : (hovered == app.id ? nil : hovered) }
+        .contextMenu {
+            if app.canQuit {
+                Button("Завершить…") { monitor.confirmQuit(app) }
+            }
+            if app.isGUI {
+                Button("Показать программу") {
+                    NSRunningApplication(processIdentifier: app.mainPID)?.activate()
+                }
+            }
+            if app.id.hasPrefix("/") && !app.id.contains("@") {
+                Button("Показать в Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: app.id)])
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Плавающее окошко на рабочем столе
+
+struct FloatingView: View {
+    @ObservedObject var monitor: Monitor
+    @ObservedObject var controller = FloatingController.shared
+    var body: some View {
+        let cpuFrac = monitor.totalCPU / Double(monitor.cores * 100)
+        let memFrac = Double(monitor.usedMemory) / Double(max(1, monitor.totalMemory))
+        let top = Array(monitor.apps.sorted { $0.cpu > $1.cpu }.prefix(3))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: monitor.heat.symbol).foregroundStyle(monitor.heat.color)
+                Text(monitor.heat.title).font(.caption).bold().lineLimit(1)
+                Spacer()
+                Button { controller.setPinned(!controller.pinned) } label: {
+                    Image(systemName: controller.pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(controller.pinned ? 0 : 45))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(controller.pinned ? Theme.amber : Theme.secondary)
+                .help(controller.pinned
+                      ? "Закреплено на этом рабочем столе. Нажмите, чтобы окошко ездило за вами"
+                      : "Окошко ездит за вами по рабочим столам. Нажмите, чтобы закрепить здесь")
+                Button { FloatingController.shared.hide() } label: {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.secondary).help("Скрыть окошко")
+            }
+            mini("CPU", String(format: "%.0f%%", cpuFrac * 100), cpuFrac,
+                 cpuFrac > 0.6 ? Theme.red : cpuFrac > 0.3 ? Theme.amber : Theme.green)
+            mini("RAM", formatBytes(monitor.usedMemory), memFrac,
+                 memFrac > 0.85 ? Theme.red : memFrac > 0.7 ? Theme.amber : Theme.blue)
+            Rectangle().fill(Theme.stroke).frame(height: 1)
+            ForEach(top) { app in
+                let level = Level(cpu: app.cpu)
+                HStack(spacing: 6) {
+                    Group {
+                        if let icon = app.icon { Image(nsImage: icon).resizable() }
+                        else { Image(systemName: "gearshape.fill").foregroundStyle(Theme.secondary) }
+                    }
+                    .frame(width: 14, height: 14)
+                    Text(app.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(String(format: "%.0f%%", app.cpu))
+                        .font(.caption.monospacedDigit()).bold()
+                        .foregroundStyle(level == .low ? Theme.text : level.color)
+                }
+                .help(explain(app))
+                .contextMenu {
+                    if app.canQuit { Button("Завершить…") { monitor.confirmQuit(app) } }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 220)
+        .foregroundStyle(Theme.text)
+        .background(Theme.background.opacity(0.94), in: RoundedRectangle(cornerRadius: 14))
+        .environment(\.colorScheme, .dark)
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(monitor.heat.color.opacity(0.45), lineWidth: 1))
+        .contextMenu {
+            Button(controller.pinned ? "Открепить (ездить за мной)" : "Закрепить на этом рабочем столе") {
+                controller.setPinned(!controller.pinned)
+            }
+            Button("Скрыть окошко") { FloatingController.shared.hide() }
+        }
+    }
+
+    func mini(_ title: String, _ value: String, _ frac: Double, _ color: Color) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.caption2).foregroundStyle(Theme.secondary).frame(width: 28, alignment: .leading)
+            Bar(fraction: frac, color: color)
+            Text(value).font(.caption.monospacedDigit()).frame(width: 50, alignment: .trailing)
+        }
+    }
+}
+
+@MainActor
+final class FloatingController: ObservableObject {
+    static let shared = FloatingController()
+    private var panel: NSPanel?
+    /// Закреплено: окошко живёт на одном рабочем столе. Откреплено: ездит за вами по всем столам.
+    @Published var pinned: Bool = UserDefaults.standard.bool(forKey: "floatingPinned")
+
+    func setPinned(_ value: Bool) {
+        pinned = value
+        UserDefaults.standard.set(value, forKey: "floatingPinned")
+        applyBehavior()
+    }
+
+    private func applyBehavior() {
+        guard let p = panel else { return }
+        // .managed = окно принадлежит текущему рабочему столу (как обычное окно)
+        p.collectionBehavior = pinned ? [.managed, .fullScreenAuxiliary]
+                                      : [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+    }
+    weak var monitor: Monitor?
+    var onChange: ((Bool) -> Void)?
+
+    var isVisible: Bool { panel?.isVisible ?? false }
+
+    func show() {
+        guard let monitor else { return }
+        if panel == nil {
+            let host = NSHostingView(rootView: FloatingView(monitor: monitor))
+            host.setFrameSize(host.fittingSize)
+            let p = NSPanel(contentRect: host.frame,
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            p.contentView = host
+            p.appearance = NSAppearance(named: .darkAqua)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.level = .floating
+            p.isMovableByWindowBackground = true
+            p.hidesOnDeactivate = false
+            if !p.setFrameUsingName("HeatWatchFloating"), let screen = NSScreen.main {
+                let f = screen.visibleFrame
+                p.setFrameTopLeftPoint(NSPoint(x: f.maxX - host.frame.width - 20, y: f.maxY - 20))
+            }
+            p.setFrameAutosaveName("HeatWatchFloating")
+            panel = p
+            applyBehavior()
+        }
+        panel?.orderFrontRegardless()
+        UserDefaults.standard.set(true, forKey: "floatingVisible")
+        onChange?(true)
+    }
+
+    func hide() {
+        panel?.orderOut(nil)
+        UserDefaults.standard.set(false, forKey: "floatingVisible")
+        onChange?(false)
+    }
+
+    func toggle() { isVisible ? hide() : show() }
+}
+
+struct MenuLabel: View {
+    @ObservedObject var monitor: Monitor
+    var body: some View {
+        let top = monitor.apps.max { $0.cpu < $1.cpu }
+        HStack(spacing: 3) {
+            Image(systemName: monitor.heat.symbol)
+            if let top, top.cpu >= 50 {
+                Text("\(String(top.name.prefix(12))) \(Int(top.cpu))%")
+            }
+        }
+    }
+}
+
+@main
+struct HeatWatchApp: App {
+    @StateObject private var monitor = Monitor()
+
+    init() {
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        // Режим проверки: HeatWatch --dump печатает таблицу и выходит
+        guard CommandLine.arguments.contains("--dump") else { return }
+        let m = Monitor()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            print("heat:", m.heat.rawValue, String(format: "totalCPU %.0f%%", m.totalCPU), "mem", formatBytes(m.usedMemory))
+            for a in m.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(12) {
+                print(String(format: "%6.1f%%  %8@  x%-3d %@ %@ %@", a.cpu, formatBytes(a.memoryBytes), a.processCount,
+                             a.name, a.isSystem ? "[sys]" : "", a.isGUI ? "[gui]" : ""))
+            }
+            print("-- top memory")
+            for a in m.apps.sorted(by: { $0.memoryBytes > $1.memoryBytes }).prefix(6) {
+                print(String(format: "%8@  %@", formatBytes(a.memoryBytes), a.name))
+            }
+            print("-- explanations")
+            for a in m.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(8) { print("•", a.name, "→", explain(a)) }
+            if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
+                let r = ImageRenderer(content: ContentView(monitor: m).background(Theme.background))
+                r.scale = 2
+                if let img = r.nsImage, let tiff = img.tiffRepresentation,
+                   let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+                }
+                let r2 = ImageRenderer(content: FloatingView(monitor: m).padding(20).background(Color.teal.opacity(0.5)))
+                r2.scale = 2
+                if let img = r2.nsImage, let tiff = img.tiffRepresentation,
+                   let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1] + ".float.png"))
+                }
+            }
+            exit(0)
+        }
+    }
+    var body: some Scene {
+        MenuBarExtra {
+            ContentView(monitor: monitor)
+        } label: {
+            MenuLabel(monitor: monitor)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
