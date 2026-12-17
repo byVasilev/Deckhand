@@ -162,6 +162,7 @@ final class Monitor: ObservableObject {
     @Published var usedMemory: Int = 0
     let totalMemory = Int(ProcessInfo.processInfo.physicalMemory)
     private var floatingStarted = false
+    private var tempTick = 0
     let cores = ProcessInfo.processInfo.activeProcessorCount
 
     private var lastCPU: [pid_t: Double] = [:]
@@ -251,6 +252,11 @@ final class Monitor: ObservableObject {
                             isSystem: isSystemPath(a.bundle ?? a.ownerPath))
         }
         heat = Heat(ProcessInfo.processInfo.thermalState)
+        tempTick += 1
+        if tempTick % 3 == 1 { TempSensors.shared.refresh() }   // температура меняется медленно: раз в 6 с
+        LoadAlerts.shared.monitor = self
+        LoadAlerts.shared.check(apps: apps)
+        KeepAwake.shared.tick(apps: apps)
         if !floatingStarted && !CommandLine.arguments.contains("--dump") {
             floatingStarted = true
             FloatingController.shared.monitor = self
@@ -359,6 +365,13 @@ private let knownProcesses: [(match: String, text: String)] = [
     ("distnoted", "Передаёт системные сообщения между программами."),
     ("cfprefsd", "Хранит настройки программ."),
     ("adb", "Android Debug Bridge: связь с Android-эмулятором или телефоном. Иногда «зависает» в цикле и грузит процессор впустую. Обычно его можно смело завершить."),
+    ("mediaanalysisd", "Фото: анализирует снимки и видео (лица, предметы, текст). Работает, когда Mac не занят, и затихает сам. Если греет Mac постоянно, откройте «Фото» и дайте ему закончить анализ на зарядке."),
+    ("spotlightknowledged", "Spotlight и Siri: разбирают содержимое файлов и программ для умного поиска. Обычно затихает через несколько минут."),
+    ("siriknowledged", "Siri: собирает подсказки из ваших программ."),
+    ("swcd", "Связывает сайты с программами (общие пароли, ссылки на приложения)."),
+    ("nehelper", "Сетевые расширения: VPN, фильтры трафика."),
+    ("WindowManager", "Окна, Stage Manager, переключение рабочих столов."),
+    ("mds_stores", "Spotlight: хранит индекс поиска."),
     ("claude", "Claude Code: ассистент в терминале или приложении Claude."),
     ("HeatWatch", "Это приложение. Оно само почти ничего не потребляет."),
 ]
@@ -435,6 +448,7 @@ struct Bar: View {
 
 struct LoadTab: View {
     @ObservedObject var monitor: Monitor
+    @ObservedObject var temps = TempSensors.shared
     @State private var sort: SortMode = .cpu
     @State private var hovered: String?
     @State private var showSystem = true
@@ -501,7 +515,7 @@ struct LoadTab: View {
             tick += 1
             // Данные обновляются каждые 2 с, а порядок строк — раз в 12 с (каждый 6-й тик).
             // Пока курсор над списком, строки не двигаются, чтобы можно было прочитать пояснение.
-            if order.isEmpty || (!listHovered && tick % 6 == 0) { reorder() }
+            if order.isEmpty || tick <= 3 || (!listHovered && tick % 6 == 0) { reorder() }
         }
         .onChange(of: sort) { _ in reorder() }
         .onChange(of: showSystem) { _ in reorder() }
@@ -519,6 +533,18 @@ struct LoadTab: View {
                 Text(heatHint).font(.caption).foregroundStyle(Theme.secondary)
             }
             Spacer()
+            if temps.available {
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack(spacing: 6) {
+                        TempSparkline(values: temps.history).frame(width: 46, height: 18)
+                        Text(TempSensors.text(temps.cpu)).font(.title2.monospacedDigit()).bold()
+                            .foregroundStyle(TempSensors.color(temps.cpu))
+                    }
+                    Text("батарея \(TempSensors.text(temps.battery)) · SSD \(TempSensors.text(temps.ssd))")
+                        .font(.caption2).foregroundStyle(Theme.secondary)
+                }
+                .help("Температура процессора по самому горячему датчику, график — за последние 5 минут.\nДо 65° — спокойно, 65–85° — под нагрузкой, выше 85° — Mac начнёт сбрасывать частоты.")
+            }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 12).fill(monitor.heat.color.opacity(0.10)))
@@ -526,10 +552,10 @@ struct LoadTab: View {
 
     var heatHint: String {
         switch monitor.heat {
-        case .nominal: return "Тепловое состояние по данным macOS"
-        case .fair: return "Mac нагрелся, но работает на полной скорости"
-        case .serious: return "macOS снижает скорость, чтобы остудить Mac"
-        case .critical: return "Сильный перегрев: закройте тяжёлые программы"
+        case .nominal: return "Оценка macOS"
+        case .fair: return "Нагрелся, скорость полная"
+        case .serious: return "macOS снижает скорость"
+        case .critical: return "Закройте тяжёлые программы"
         }
     }
 
@@ -552,7 +578,8 @@ struct LoadTab: View {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Больше всех грузит: \(t.name)").font(.callout).bold().lineLimit(1)
-                Text(String(format: "%.0f%% процессора (≈ %.1f ядра)", t.cpu, t.cpu / 100))
+                Text(String(format: "%.0f%% процессора (≈ %.1f ядра)", t.cpu, t.cpu / 100)
+                     + (LoadAlerts.shared.sustained(t.id).map { $0 >= 60 ? " · уже \(Int($0 / 60)) мин" : "" } ?? ""))
                     .font(.caption).foregroundStyle(Theme.secondary)
             }
             Spacer()
@@ -728,6 +755,8 @@ struct FloatingView: View {
     @ObservedObject var controller = FloatingController.shared
     @ObservedObject var shots = ScreenshotStore.shared
     @ObservedObject var shelf = ShelfStore.shared
+    @ObservedObject var temps = TempSensors.shared
+    @ObservedObject var awake = KeepAwake.shared
     @AppStorage(FloatBlocks.loadKey) private var showLoad = true
     @AppStorage(FloatBlocks.shotsKey) private var showShots = true
     @AppStorage(FloatBlocks.shelfKey) private var showShelf = true
@@ -774,6 +803,15 @@ struct FloatingView: View {
         HStack(spacing: 6) {
             Image(systemName: monitor.heat.symbol).foregroundStyle(monitor.heat.color)
             Text(monitor.heat.title).font(.caption).bold().lineLimit(1)
+            if temps.available {
+                Text(TempSensors.text(temps.cpu)).font(.caption.monospacedDigit()).bold()
+                    .foregroundStyle(TempSensors.color(temps.cpu))
+                    .help("Температура процессора")
+            }
+            if awake.isOn {
+                Image(systemName: "cup.and.saucer.fill").font(.system(size: 10)).foregroundStyle(Theme.amber)
+                    .help("Не засыпать: \(awake.status)")
+            }
             Spacer()
             Button { controller.setPinned(!controller.pinned) } label: {
                 Image(systemName: controller.pinned ? "pin.fill" : "pin")
@@ -996,10 +1034,15 @@ final class FloatingController: ObservableObject {
 
 struct MenuLabel: View {
     @ObservedObject var monitor: Monitor
+    @ObservedObject var temps = TempSensors.shared
+    @ObservedObject var awake = KeepAwake.shared
+    @AppStorage("menuTemp") private var menuTemp = true
     var body: some View {
         let top = monitor.apps.max { $0.cpu < $1.cpu }
         HStack(spacing: 3) {
             Image(systemName: monitor.heat.symbol)
+            if menuTemp, temps.available { Text(TempSensors.text(temps.cpu)) }
+            if awake.isOn { Image(systemName: "cup.and.saucer.fill") }
             if let top, top.cpu >= 50 {
                 Text("\(String(top.name.prefix(12))) \(Int(top.cpu))%")
             }
@@ -1035,8 +1078,56 @@ struct HeatWatchApp: App {
                     print("thumb test:", first.url.lastPathComponent, img.size, isIcon ? "ICON" : "OK")
                 }
             }
+            if CommandLine.arguments.contains("--awake-test") {
+                KeepAwake.shared.start(minutes: 1)
+                let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/pmset"); t.arguments = ["-g", "assertions"]
+                let pipe = Pipe(); t.standardOutput = pipe; try? t.run(); t.waitUntilExit()
+                let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                print("awake holding:", KeepAwake.shared.holding, "| in pmset:", out.contains("HeatWatch"))
+                KeepAwake.shared.stop()
+                print("awake after stop:", KeepAwake.shared.holding)
+            }
             print("-- explanations")
             for a in m.apps.sorted(by: { $0.cpu > $1.cpu }).prefix(8) { print("•", a.name, "→", explain(a)) }
+            // HeatWatch --dump --tab-test disk files|apps out.png : настоящий снимок главного окна на вкладке
+            if let i = CommandLine.arguments.firstIndex(of: "--tab-test"), i + 3 < CommandLine.arguments.count {
+                let tabName = CommandLine.arguments[i + 1], sub = CommandLine.arguments[i + 2], out = CommandLine.arguments[i + 3]
+                Task { @MainActor in
+                    let savedTab = UserDefaults.standard.string(forKey: "mainTab")
+                    let savedMode = UserDefaults.standard.string(forKey: "diskMode")
+                    UserDefaults.standard.set(tabName, forKey: "mainTab")
+                    if tabName == "disk" {
+                        UserDefaults.standard.set(sub == "apps" ? DiskMode.apps.rawValue : DiskMode.files.rawValue, forKey: "diskMode")
+                    }
+                    let host = NSHostingView(rootView: MainView(monitor: m))
+                    host.setFrameSize(host.fittingSize)
+                    let w = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    w.contentView = host
+                    w.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+                    w.orderFrontRegardless()
+                    let start = Date()
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    while (DiskStore.shared.scanningFiles || DiskStore.shared.scanningApps) && Date().timeIntervalSince(start) < 120 {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    }
+                    let d = DiskStore.shared
+                    print(String(format: "scan %.1fs: files=%d apps=%d free=%@", Date().timeIntervalSince(start),
+                                 d.files.count, d.apps.count, formatSize(d.volumeFree)))
+                    for f in d.files.prefix(5) { print("  file", formatSize(f.size), f.kind.rawValue, usedAgo(f.lastUsed), f.url.lastPathComponent) }
+                    for a in d.apps.prefix(5) { print("  app", formatSize(a.total), "=", formatSize(a.appBytes), "+", formatSize(a.dataBytes), a.name) }
+                    for item in ScreenshotStore.shared.items.prefix(12) { _ = await Thumbs.shared.thumbnail(item.url) }
+                    for f in d.files.prefix(14) { _ = await Thumbs.shared.thumbnail(f.url) }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                        host.cacheDisplay(in: host.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+                    }
+                    UserDefaults.standard.set(savedTab ?? "load", forKey: "mainTab")
+                    UserDefaults.standard.set(savedMode ?? DiskMode.files.rawValue, forKey: "diskMode")
+                    exit(0)
+                }
+                return
+            }
             if let i = CommandLine.arguments.firstIndex(of: "--panel-test"), i + 1 < CommandLine.arguments.count {
                 let out = CommandLine.arguments[i + 1]
                 Task { @MainActor in

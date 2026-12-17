@@ -3,13 +3,13 @@ import SwiftUI
 import AppKit
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case load, shots, shelf
+    case load, shots, shelf, disk
     var id: String { rawValue }
     var title: String {
-        switch self { case .load: return "Нагрузка"; case .shots: return "Скриншоты"; case .shelf: return "Полка" }
+        switch self { case .load: return "Нагрузка"; case .shots: return "Скриншоты"; case .shelf: return "Полка"; case .disk: return "Диск" }
     }
     var symbol: String {
-        switch self { case .load: return "flame"; case .shots: return "camera.viewfinder"; case .shelf: return "tray.full" }
+        switch self { case .load: return "flame"; case .shots: return "camera.viewfinder"; case .shelf: return "tray.full"; case .disk: return "internaldrive" }
     }
 }
 
@@ -39,6 +39,7 @@ struct MainView: View {
                 case .load: LoadTab(monitor: monitor)
                 case .shots: ScreenshotsTab()
                 case .shelf: ShelfTab()
+                case .disk: DiskTab()
                 }
             }
             .frame(height: Self.contentHeight, alignment: .top)
@@ -75,7 +76,8 @@ struct MainView: View {
                                 .background(Capsule().fill(selected ? Theme.text.opacity(0.2) : Theme.blue.opacity(0.35)))
                         }
                     }
-                    .font(.callout.weight(selected ? .semibold : .regular))
+                    .font(.caption.weight(selected ? .semibold : .regular))
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
                     .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Theme.cardHover : .clear))
@@ -108,6 +110,9 @@ struct MainView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .help("Какие блоки показывать в плавающем окошке")
+
+            AwakeMenu()
+            SettingsMenu()
 
             Spacer()
             Button {

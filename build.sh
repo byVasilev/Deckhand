@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 APP=HeatWatch.app
-VERSION=1.1.1
+VERSION=1.2
 rm -rf "$APP" build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build
 
@@ -28,6 +28,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>HeatWatch</string>
 <key>CFBundleDisplayName</key><string>HeatWatch</string>
+<key>CFBundleDevelopmentRegion</key><string>ru</string>
+<key>CFBundleLocalizations</key><array><string>ru</string></array>
 <key>CFBundleIdentifier</key><string>io.github.byvasilev.heatwatch</string>
 <key>CFBundleExecutable</key><string>HeatWatch</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>

@@ -200,6 +200,8 @@ final class FileDragNSView: NSView, NSDraggingSource {
     private var dragged = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// Плавающее окошко двигается за фон. Здесь запрещаем: нажатие должно достаться файлу, а не окну
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
