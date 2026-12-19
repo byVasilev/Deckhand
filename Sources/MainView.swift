@@ -51,6 +51,7 @@ struct MainView: View {
         .frame(width: 420)
         .foregroundStyle(Theme.text)
         .background(Theme.background)
+        .overlay(ConfirmOverlay())
         .overlay(ToastOverlay())
         .preferredColorScheme(.dark)
         .tint(Theme.blue)

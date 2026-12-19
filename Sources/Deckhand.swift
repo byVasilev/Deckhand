@@ -302,24 +302,17 @@ final class Monitor: ObservableObject {
     }
 
     func confirmQuit(_ app: AppUsage) {
-        let alert = NSAlert()
-        alert.messageText = "Завершить «\(app.name)»?"
         var info = String(format: "Сейчас: процессор %.0f%%, память %@.", app.cpu, formatBytes(app.memoryBytes))
         if app.processCount > 1 { info += " Процессов в группе: \(app.processCount)." }
         info += app.isGUI ? "\n\nНесохранённые данные в этой программе могут пропасть."
                           : "\n\nЭто фоновый процесс. Программа, которая его запустила, может перестать работать как надо."
-        alert.informativeText = info
-        alert.alertStyle = app.cpu >= 80 ? .critical : .warning
-        if let icon = app.icon { let big = icon.copy() as! NSImage; big.size = NSSize(width: 64, height: 64); alert.icon = big }
-        alert.addButton(withTitle: "Завершить")
-        alert.addButton(withTitle: "Отмена")
-        alert.addButton(withTitle: "Завершить принудительно")
-        NSApp.activate(ignoringOtherApps: true)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: quit(app, force: false)
-        case .alertThirdButtonReturn: quit(app, force: true)
-        default: break
-        }
+        var icon: NSImage?
+        if let i = app.icon { let big = i.copy() as! NSImage; big.size = NSSize(width: 64, height: 64); icon = big }
+        ConfirmCenter.shared.ask("Завершить «\(app.name)»?", info, icon: icon, buttons: [
+            ConfirmButton(title: "Завершить", role: .destructive) { self.quit(app, force: false) },
+            ConfirmButton(title: "Завершить принудительно", role: .destructive) { self.quit(app, force: true) },
+            ConfirmButton(title: "Отмена", role: .cancel),
+        ])
     }
 }
 
@@ -1116,6 +1109,11 @@ struct DeckhandApp: App {
                     for a in d.apps.prefix(5) { print("  app", formatSize(a.total), "=", formatSize(a.appBytes), "+", formatSize(a.dataBytes), a.name) }
                     for item in ScreenshotStore.shared.items.prefix(12) { _ = await Thumbs.shared.thumbnail(item.url) }
                     for f in d.files.prefix(14) { _ = await Thumbs.shared.thumbnail(f.url) }
+                    if CommandLine.arguments.contains("--confirm") {   // проверка окна подтверждения (ничего не удаляет)
+                        d.selection = Set(d.files.prefix(2).map(\.id))
+                        print("confirm in window:", ConfirmCenter.shared.mainVisible)
+                        if ConfirmCenter.shared.mainVisible { d.confirmTrashSelected() }
+                    }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
                         host.cacheDisplay(in: host.bounds, to: rep)

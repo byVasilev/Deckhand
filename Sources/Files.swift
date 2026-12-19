@@ -462,3 +462,125 @@ extension View {
         modifier(HoverTip(text: text, placement: placement, align: align, external: hovering))
     }
 }
+
+// MARK: - Подтверждение внутри окна
+//
+// Системное окно-предупреждение (NSAlert) забирает фокус, и окно из строки меню
+// от этого закрывается. Поэтому в главном окне спрашиваем прямо в нём, поверх содержимого.
+// Если главное окно закрыто (например, нажали кнопку в уведомлении), показываем обычный NSAlert.
+
+struct ConfirmButton {
+    enum Role { case normal, destructive, cancel }
+    let title: String
+    var role: Role = .normal
+    var action: () -> Void = {}
+}
+
+struct ConfirmRequest: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    var icon: NSImage? = nil
+    let buttons: [ConfirmButton]
+}
+
+@MainActor
+final class ConfirmCenter: ObservableObject {
+    static let shared = ConfirmCenter()
+    @Published var request: ConfirmRequest?
+    var mainVisible = false
+
+    func ask(_ title: String, _ message: String, icon: NSImage? = nil, buttons: [ConfirmButton]) {
+        let req = ConfirmRequest(title: title, message: message, icon: icon, buttons: buttons)
+        if mainVisible {
+            withAnimation(.easeOut(duration: 0.15)) { request = req }
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        if let icon { alert.icon = icon }
+        for b in buttons { alert.addButton(withTitle: b.title) }
+        NSApp.activate(ignoringOtherApps: true)
+        let i = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        if i >= 0 && i < buttons.count { buttons[i].action() }
+    }
+
+    func answer(_ b: ConfirmButton) {
+        withAnimation(.easeOut(duration: 0.12)) { request = nil }
+        b.action()
+    }
+
+    func cancel() { withAnimation(.easeOut(duration: 0.12)) { request = nil } }
+}
+
+struct ConfirmOverlay: View {
+    @ObservedObject var center = ConfirmCenter.shared
+
+    var body: some View {
+        ZStack {
+            if let r = center.request {
+                Color.black.opacity(0.5)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { center.cancel() }
+                    .transition(.opacity)
+                card(r)
+                    .transition(.scale(scale: 0.95).combined(with: .opacity))
+            }
+        }
+        .onAppear { center.mainVisible = true }
+        .onDisappear { center.mainVisible = false; center.request = nil }
+    }
+
+    private func card(_ r: ConfirmRequest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                if let icon = r.icon {
+                    Image(nsImage: icon).resizable().frame(width: 36, height: 36)
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(Theme.amber)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(r.title).font(.headline).foregroundStyle(Theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(r.message).font(.callout).foregroundStyle(Theme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            // Две кнопки — в ряд, больше — столбиком
+            let layout = r.buttons.count > 2
+                ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                ForEach(Array(r.buttons.enumerated()), id: \.offset) { i, b in
+                    button(b, isDefault: i == 0)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.stroke))
+        .shadow(color: .black.opacity(0.5), radius: 20, y: 8)
+    }
+
+    @ViewBuilder private func button(_ b: ConfirmButton, isDefault: Bool) -> some View {
+        let fill: Color = b.role == .destructive ? Theme.red.opacity(0.9)
+                        : (b.role == .cancel ? Theme.track : Theme.blue.opacity(0.9))
+        let base = Button { center.answer(b) } label: {
+            Text(b.title).font(.callout.weight(.semibold))
+                .foregroundStyle(b.role == .cancel ? Theme.text : .white)
+                .frame(maxWidth: .infinity).padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 8).fill(fill))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        if b.role == .cancel {
+            base.keyboardShortcut(.cancelAction)
+        } else if isDefault {
+            base.keyboardShortcut(.defaultAction)
+        } else {
+            base
+        }
+    }
+}

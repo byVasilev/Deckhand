@@ -284,34 +284,31 @@ final class DiskStore: ObservableObject {
         let chosen = files.filter { selection.contains($0.id) }
         guard !chosen.isEmpty else { return }
         let total = chosen.reduce(Int64(0)) { $0 + $1.size }
-        let alert = NSAlert()
-        alert.messageText = "Переместить в Корзину \(chosen.count) \(chosen.count == 1 ? "файл" : "файлов")?"
         let names = chosen.prefix(6).map { "• \($0.url.lastPathComponent)" }.joined(separator: "\n")
-        alert.informativeText = "Всего \(formatSize(total)).\n\n\(names)\(chosen.count > 6 ? "\n…и ещё \(chosen.count - 6)" : "")\n\nФайлы можно будет вернуть из Корзины."
-        alert.addButton(withTitle: "В Корзину")
-        alert.addButton(withTitle: "Отмена")
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn { trash(chosen) }
+        ConfirmCenter.shared.ask(
+            "Переместить в Корзину \(chosen.count) \(filesWord(chosen.count))?",
+            "Всего \(formatSize(total)).\n\n\(names)\(chosen.count > 6 ? "\n…и ещё \(chosen.count - 6)" : "")\n\nФайлы можно будет вернуть из Корзины.",
+            buttons: [ConfirmButton(title: "В Корзину", role: .destructive) { self.trash(chosen) },
+                      ConfirmButton(title: "Отмена", role: .cancel)])
     }
 
     func confirmRemoveApp(_ app: AppSize) {
-        let alert = NSAlert()
-        alert.messageText = "Удалить «\(app.name)»?"
         var info = "Программа (\(formatSize(app.appBytes))) переместится в Корзину."
         if app.dataBytes > 0 {
             info += "\n\nЕё данные и кэш (\(formatSize(app.dataBytes))) тоже можно убрать: настройки, история, загруженные файлы программы пропадут."
         }
-        alert.informativeText = info
-        alert.icon = NSWorkspace.shared.icon(forFile: app.url.path)
-        alert.addButton(withTitle: "Только программу")
-        alert.addButton(withTitle: "Отмена")
-        if app.dataBytes > 0 { alert.addButton(withTitle: "Программу и данные") }
-        NSApp.activate(ignoringOtherApps: true)
-        let r = alert.runModal()
-        var urls: [URL] = []
-        if r == .alertFirstButtonReturn { urls = [app.url] }
-        else if r == .alertThirdButtonReturn { urls = [app.url] + app.dataFolders + app.cacheFolders }
-        guard !urls.isEmpty else { return }
+        var buttons = [ConfirmButton(title: "Только программу", role: .destructive) { self.removeApp(app, urls: [app.url]) }]
+        if app.dataBytes > 0 {
+            buttons.append(ConfirmButton(title: "Программу и данные", role: .destructive) {
+                self.removeApp(app, urls: [app.url] + app.dataFolders + app.cacheFolders)
+            })
+        }
+        buttons.append(ConfirmButton(title: "Отмена", role: .cancel))
+        ConfirmCenter.shared.ask("Удалить «\(app.name)»?", info,
+                                 icon: NSWorkspace.shared.icon(forFile: app.url.path), buttons: buttons)
+    }
+
+    private func removeApp(_ app: AppSize, urls: [URL]) {
         trashNow(urls) { moved in
             if moved > 0 {
                 withAnimation { self.apps.removeAll { $0.id == app.id } }
@@ -325,18 +322,18 @@ final class DiskStore: ObservableObject {
 
     func confirmClearCache(_ app: AppSize) {
         guard !app.cacheFolders.isEmpty else { return }
-        let alert = NSAlert()
-        alert.messageText = "Очистить кэш «\(app.name)»?"
-        alert.informativeText = "Кэш (\(formatSize(app.cacheBytes))) — это временные файлы. Программа создаст их заново, когда понадобятся. Лучше сначала закрыть программу."
-        alert.addButton(withTitle: "Очистить")
-        alert.addButton(withTitle: "Отмена")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        trashNow(app.cacheFolders) { _ in
-            Toast.shared.show("Кэш «\(app.name)» в Корзине")
-            self.scanApps()
-            self.refreshVolume()
-        }
+        ConfirmCenter.shared.ask(
+            "Очистить кэш «\(app.name)»?",
+            "Кэш (\(formatSize(app.cacheBytes))) — это временные файлы. Программа создаст их заново, когда понадобятся. Лучше сначала закрыть программу.",
+            icon: NSWorkspace.shared.icon(forFile: app.url.path),
+            buttons: [ConfirmButton(title: "Очистить", role: .destructive) {
+                          self.trashNow(app.cacheFolders) { _ in
+                              Toast.shared.show("Кэш «\(app.name)» в Корзине")
+                              self.scanApps()
+                              self.refreshVolume()
+                          }
+                      },
+                      ConfirmButton(title: "Отмена", role: .cancel)])
     }
 
     func menu(for f: BigFile) -> [MenuAction] {
@@ -550,7 +547,20 @@ func usedAgo(_ d: Date?) -> String {
 struct FileRow: View {
     let file: BigFile
     @ObservedObject var store = DiskStore.shared
+    // Наведение считаем по всей строке: и по области с файлом (её отслеживает AppKit),
+    // и по кнопкам справа. Небольшая задержка при уходе, чтобы кнопки не мигали при переходе.
     @State private var hover = false
+    @State private var overFile = false
+    @State private var overRow = false
+    @State private var hideWork: DispatchWorkItem?
+
+    private func updateHover() {
+        hideWork?.cancel()
+        if overFile || overRow { hover = true; return }
+        let w = DispatchWorkItem { hover = false }
+        hideWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+    }
 
     var body: some View {
         let selected = store.selection.contains(file.id)
@@ -586,7 +596,7 @@ struct FileRow: View {
             .fileDrag(urls: { [file.url] },
                       onClick: { if selected { store.selection.remove(file.id) } else { store.selection.insert(file.id) } },
                       onDoubleClick: { FileActions.open(file.url) },
-                      onHover: { hover = $0 },
+                      onHover: { overFile = $0; updateHover() },
                       menu: { store.menu(for: file) })
 
             // Кнопки справа появляются при наведении: «Показать в Finder» и «В Корзину».
@@ -604,6 +614,8 @@ struct FileRow: View {
         .font(.callout)
         .padding(.horizontal, 6).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Theme.blue.opacity(0.14) : (hover ? Theme.cardHover : .clear)))
+        .contentShape(Rectangle())
+        .onHover { overRow = $0; updateHover() }
         .help("\(file.url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))\nКлик — выбрать · двойной клик — открыть · 📁 — показать в Finder")
     }
 }
@@ -669,4 +681,12 @@ struct AppRow: View {
                   })
         .help("\(app.url.path)\nПравый клик — очистить кэш или удалить")
     }
+}
+
+/// 1 файл, 2 файла, 5 файлов
+func filesWord(_ n: Int) -> String {
+    let d = n % 10, h = n % 100
+    if d == 1 && h != 11 { return "файл" }
+    if (2...4).contains(d) && !(12...14).contains(h) { return "файла" }
+    return "файлов"
 }
