@@ -175,7 +175,7 @@ final class KeepAwake: ObservableObject {
         case .claude:
             // Claude Code в терминале и в приложении Claude работает процессами с именем «claude»
             let busy = apps.contains { $0.name.lowercased().hasPrefix("claude") && $0.name != "Claude" && $0.cpu > 2 }
-            claudeBusy = busy
+            if claudeBusy != busy { claudeBusy = busy }
             if busy { claudeLastActive = Date() }
             let active = claudeLastActive.map { Date().timeIntervalSince($0) < Self.claudeGrace } ?? false
             if active && !holding { hold() }

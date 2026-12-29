@@ -162,7 +162,8 @@ final class Monitor: ObservableObject {
     @Published var usedMemory: Int = 0
     let totalMemory = Int(ProcessInfo.processInfo.physicalMemory)
     private var floatingStarted = false
-    private var tempTick = 0
+    private var lastTemp = Date.distantPast
+    private var refreshing = false
     let cores = ProcessInfo.processInfo.activeProcessorCount
 
     private var lastCPU: [pid_t: Double] = [:]
@@ -172,8 +173,12 @@ final class Monitor: ObservableObject {
 
     init() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+        schedule()
+        MainPulse.shared.onOpen = { [weak self] in
+            guard let self else { return }
+            // Окно открыли: обновляем сразу (если данные не совсем свежие) и переходим на частый опрос
+            if self.lastTime.map({ Date().timeIntervalSince($0) > 1 }) ?? true { self.refresh() }
+            self.schedule()
         }
         NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
                                                object: nil, queue: .main) { [weak self] _ in
@@ -181,12 +186,28 @@ final class Monitor: ObservableObject {
         }
     }
 
+    /// Каждый опрос — это запуск ps, поэтому часто опрашиваем, только пока открыто главное окно
+    static let activeInterval: TimeInterval = 2, idleInterval: TimeInterval = 5
+
+    private func schedule() {
+        timer?.invalidate()
+        let every = MainPulse.shared.visible ? Self.activeInterval : Self.idleInterval
+        let t = Timer(timeInterval: every, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.refresh(); self?.schedule() }
+        }
+        t.tolerance = every * 0.1
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
     func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
         Task.detached(priority: .utility) {
             let procs = readProcesses()
             let fps = procs.map { footprint($0.pid) }
             let resp = procs.map { responsiblePID($0.pid) }
-            await MainActor.run { self.aggregate(procs, fps, resp) }
+            await MainActor.run { self.refreshing = false; self.aggregate(procs, fps, resp) }
         }
     }
 
@@ -252,11 +273,15 @@ final class Monitor: ObservableObject {
                             isSystem: isSystemPath(a.bundle ?? a.ownerPath))
         }
         heat = Heat(ProcessInfo.processInfo.thermalState)
-        tempTick += 1
-        if tempTick % 3 == 1 { TempSensors.shared.refresh() }   // температура меняется медленно: раз в 6 с
+        if now.timeIntervalSince(lastTemp) > 4.4 { lastTemp = now; TempSensors.shared.refresh() }   // раз в 5–6 с
         LoadAlerts.shared.monitor = self
         LoadAlerts.shared.check(apps: apps)
         KeepAwake.shared.tick(apps: apps)
+        let top = apps.max { $0.cpu < $1.cpu }.flatMap { $0.cpu >= 50 ? "\($0.name.prefix(12)) \(Int($0.cpu))%" : nil }
+        MenuState.shared.update(.init(symbol: heat.symbol,
+                                      temp: TempSensors.shared.available ? TempSensors.text(TempSensors.shared.cpu) : nil,
+                                      top: top))
+        MainPulse.shared.beat()
         if !floatingStarted && !CommandLine.arguments.contains("--dump") {
             floatingStarted = true
             FloatingController.shared.monitor = self
@@ -403,6 +428,7 @@ enum Theme {
     static let cardHover  = hex(0x313339)
     static let stroke     = hex(0x3A3D43)
     static let track      = hex(0x34363B)
+    static let selected      = hex(0x4A4D55)
     static let text       = hex(0xE8E9EB)
     static let secondary  = hex(0x9A9DA3)
     static let green      = hex(0x5FD38D)
@@ -425,6 +451,7 @@ enum SortMode: String, CaseIterable {
 struct Bar: View {
     let fraction: Double
     let color: Color
+    var animated = true
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
@@ -435,18 +462,20 @@ struct Bar: View {
             }
         }
         .frame(height: 6)
-        .animation(.easeOut(duration: 0.4), value: fraction)
+        .animation(animated ? .easeOut(duration: 0.4) : nil, value: fraction)
     }
 }
 
 struct LoadTab: View {
-    @ObservedObject var monitor: Monitor
-    @ObservedObject var temps = TempSensors.shared
+    // Не подписываемся на monitor напрямую: перерисовкой управляет pulse, он молчит, пока окно закрыто
+    let monitor: Monitor
+    let temps = TempSensors.shared
+    @ObservedObject var pulse = MainPulse.shared
     @State private var sort: SortMode = .cpu
     @State private var hovered: String?
     @State private var showSystem = true
     @State private var order: [String] = []
-    @State private var tick = 0
+    @State private var lastOrder = Date.distantPast
     @State private var listHovered = false
     static let rowCount = 10
 
@@ -458,7 +487,7 @@ struct LoadTab: View {
         return list.prefix(Self.rowCount).map(\.id)
     }
 
-    /// Порядок обновляется раз в 12 секунд с плавной анимацией, цифры — каждые 2 секунды
+    /// Порядок обновляется раз в 12 секунд с плавной анимацией, цифры — каждые 2 секунды (пока окно открыто)
     var sorted: [AppUsage] {
         let byID = Dictionary(monitor.apps.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let ids = order.isEmpty ? computeOrder() : order
@@ -466,6 +495,7 @@ struct LoadTab: View {
     }
 
     func reorder() {
+        lastOrder = Date()
         withAnimation(.easeInOut(duration: 0.35)) { order = computeOrder() }
     }
 
@@ -482,10 +512,7 @@ struct LoadTab: View {
             if let t = topCulprit { culpritCard(t) } else { calmCard }
             gauges
             HStack(spacing: 10) {
-                Picker("", selection: $sort) {
-                    ForEach(SortMode.allCases, id: \.self) { Label($0.rawValue, systemImage: $0.symbol).tag($0) }
-                }
-                .pickerStyle(.segmented).labelsHidden()
+                Segmented(options: SortMode.allCases, title: { $0.rawValue }, selection: $sort)
                 Toggle("Системные", isOn: $showSystem).toggleStyle(.checkbox).controlSize(.small)
                     .help("Показывать системные процессы macOS")
             }
@@ -504,11 +531,13 @@ struct LoadTab: View {
 
             infoPanel
         }
-        .onReceive(monitor.$apps) { _ in
-            tick += 1
-            // Данные обновляются каждые 2 с, а порядок строк — раз в 12 с (каждый 6-й тик).
+        .onReceive(pulse.$count) { _ in
+            // Цифры обновляются каждые 2 с, а порядок строк — раз в 12 с.
             // Пока курсор над списком, строки не двигаются, чтобы можно было прочитать пояснение.
-            if order.isEmpty || tick <= 3 || (!listHovered && tick % 6 == 0) { reorder() }
+            // Сразу после открытия окна сортируем при каждом обновлении: прежний порядок уже устарел.
+            let now = Date()
+            let justOpened = now.timeIntervalSince(pulse.openedAt) < 5
+            if order.isEmpty || (!listHovered && (justOpened || now.timeIntervalSince(lastOrder) >= 11.5)) { reorder() }
         }
         .onChange(of: sort) { _ in reorder() }
         .onChange(of: showSystem) { _ in reorder() }
@@ -905,7 +934,7 @@ struct FloatingView: View {
     func mini(_ title: String, _ value: String, _ frac: Double, _ color: Color) -> some View {
         HStack(spacing: 6) {
             Text(title).font(.caption2).foregroundStyle(Theme.secondary).frame(width: 28, alignment: .leading)
-            Bar(fraction: frac, color: color)
+            Bar(fraction: frac, color: color, animated: false)
             Text(value).font(.caption.monospacedDigit()).frame(width: 50, alignment: .trailing)
         }
     }
@@ -947,6 +976,7 @@ final class FloatingController: ObservableObject {
     }
     weak var monitor: Monitor?
     var onChange: ((Bool) -> Void)?
+    private var moveObserver: NSObjectProtocol?
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
@@ -969,7 +999,7 @@ final class FloatingController: ObservableObject {
             p.hidesOnDeactivate = false
             // Запоминаем верхний левый угол сами: высота окошка меняется, а верх должен стоять на месте
             p.setFrameTopLeftPoint(savedTopLeft() ?? defaultTopLeft(width: FloatingView.width))
-            NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak p] _ in
+            moveObserver = NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak p] _ in
                 guard let p else { return }
                 UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: p.frame.minX, y: p.frame.maxY)), forKey: "floatTopLeft")
             }
@@ -983,7 +1013,13 @@ final class FloatingController: ObservableObject {
     }
 
     func hide() {
-        panel?.orderOut(nil)
+        // Не просто прячем, а убираем совсем: спрятанное окошко продолжало бы перерисовываться
+        if let p = panel {
+            p.orderOut(nil)
+            panel = nil
+            if let o = moveObserver { NotificationCenter.default.removeObserver(o); moveObserver = nil }
+            DispatchQueue.main.async { p.contentView = nil }
+        }
         UserDefaults.standard.set(false, forKey: "floatingVisible")
         onChange?(false)
     }
@@ -1025,26 +1061,23 @@ final class FloatingController: ObservableObject {
 }
 
 struct MenuLabel: View {
-    @ObservedObject var monitor: Monitor
-    @ObservedObject var temps = TempSensors.shared
+    @ObservedObject var state = MenuState.shared
     @ObservedObject var awake = KeepAwake.shared
     @AppStorage("menuTemp") private var menuTemp = true
     var body: some View {
-        let top = monitor.apps.max { $0.cpu < $1.cpu }
         HStack(spacing: 3) {
-            Image(systemName: monitor.heat.symbol)
-            if menuTemp, temps.available { Text(TempSensors.text(temps.cpu)) }
+            Image(systemName: state.content.symbol)
+            if menuTemp, let t = state.content.temp { Text(t) }
             if awake.isOn { Image(systemName: "cup.and.saucer.fill") }
-            if let top, top.cpu >= 50 {
-                Text("\(String(top.name.prefix(12))) \(Int(top.cpu))%")
-            }
+            if let top = state.content.top { Text(top) }
         }
     }
 }
 
 @main
 struct DeckhandApp: App {
-    @StateObject private var monitor = Monitor()
+    // Не @StateObject: иначе каждое обновление данных перестраивает всё приложение целиком
+    private static let monitor = Monitor()
 
     init() {
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
@@ -1183,9 +1216,9 @@ struct DeckhandApp: App {
     }
     var body: some Scene {
         MenuBarExtra {
-            MainView(monitor: monitor)
+            MainView(monitor: Self.monitor)
         } label: {
-            MenuLabel(monitor: monitor)
+            MenuLabel()
         }
         .menuBarExtraStyle(.window)
     }

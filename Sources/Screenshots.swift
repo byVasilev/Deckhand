@@ -24,8 +24,8 @@ final class ScreenshotStore: ObservableObject {
     private init() {
         watch()
         scan()
-        // Подстраховка: раз в 5 секунд перечитываем папку (и замечаем, если её сменили в настройках)
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        // Подстраховка: раз в 30 секунд перечитываем папку (и замечаем, если её сменили в настройках)
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshFolder() }
         }
     }
@@ -51,8 +51,21 @@ final class ScreenshotStore: ObservableObject {
 
     private func watch() {
         source?.cancel()
-        let fd = open(folder.path, O_EVTONLY)
-        guard fd >= 0 else { return }
+        source = nil
+        let path = folder.path
+        // Открываем в фоне: пока macOS ждёт ответа на вопрос о доступе к папке, open() не возвращается,
+        // и в главном потоке это замораживало всё приложение
+        DispatchQueue.global(qos: .utility).async {
+            let fd = open(path, O_EVTONLY)
+            guard fd >= 0 else { return }
+            DispatchQueue.main.async {
+                guard self.folder.path == path, self.source == nil else { close(fd); return }
+                self.startSource(fd)
+            }
+        }
+    }
+
+    private func startSource(_ fd: Int32) {
         let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete],
                                                           queue: .main)
         s.setEventHandler { [weak self] in
@@ -62,6 +75,7 @@ final class ScreenshotStore: ObservableObject {
         s.setCancelHandler { close(fd) }
         s.resume()
         source = s
+        scan()
     }
 
     func scan() {
@@ -74,11 +88,11 @@ final class ScreenshotStore: ObservableObject {
                 self.scanning = false
                 switch result {
                 case .success(let list):
-                    self.accessDenied = false
+                    if self.accessDenied { self.accessDenied = false }
                     if list != self.items { withAnimation(.easeOut(duration: 0.25)) { self.items = list } }
                 case .failure:
-                    self.accessDenied = true
-                    self.items = []
+                    if !self.accessDenied { self.accessDenied = true }
+                    if !self.items.isEmpty { self.items = [] }
                 }
             }
         }

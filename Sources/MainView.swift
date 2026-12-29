@@ -19,7 +19,7 @@ enum FloatBlocks {
 }
 
 struct MainView: View {
-    @ObservedObject var monitor: Monitor
+    let monitor: Monitor
     @ObservedObject var shelf = ShelfStore.shared
     @AppStorage("mainTab") private var tab: MainTab = .load
     @AppStorage(FloatBlocks.loadKey) private var floatLoad = true
@@ -51,6 +51,7 @@ struct MainView: View {
         .frame(width: 420)
         .foregroundStyle(Theme.text)
         .background(Theme.background)
+        .background(MainWindowProbe())
         .overlay(ConfirmOverlay())
         .overlay(ToastOverlay())
         .preferredColorScheme(.dark)

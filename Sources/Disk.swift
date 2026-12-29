@@ -367,10 +367,7 @@ struct DiskTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             volumeCard
-            Picker("", selection: $mode) {
-                ForEach(DiskMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented).labelsHidden()
+            Segmented(options: DiskMode.allCases, title: { $0.rawValue }, selection: $mode)
             .frame(maxWidth: .infinity)
 
             switch mode {
