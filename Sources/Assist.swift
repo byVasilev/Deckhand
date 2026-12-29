@@ -234,6 +234,7 @@ final class LoadAlerts: NSObject, ObservableObject, UNUserNotificationCenterDele
     @AppStorage("alertsOn") var enabled = true
     @AppStorage("alertThreshold") var threshold = 80     // % одного ядра
     @AppStorage("alertMinutes") var minutes = 5
+    @AppStorage("alertSystem") var systemToo = true      // предупреждать и о системных процессах
     @Published private(set) var ignored: [String] = UserDefaults.standard.stringArray(forKey: "alertIgnore") ?? []
 
     weak var monitor: Monitor?
@@ -251,28 +252,50 @@ final class LoadAlerts: NSObject, ObservableObject, UNUserNotificationCenterDele
         c.delegate = self
         let quit = UNNotificationAction(identifier: "quit", title: "Завершить…", options: [.foreground])
         let ignore = UNNotificationAction(identifier: "ignore", title: "Не следить за ней", options: [])
-        c.setNotificationCategories([UNNotificationCategory(identifier: "load", actions: [quit, ignore],
-                                                            intentIdentifiers: [], options: [])])
+        let help = UNNotificationAction(identifier: "help", title: "Что делать", options: [.foreground])
+        c.setNotificationCategories([
+            UNNotificationCategory(identifier: "load", actions: [quit, ignore], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "loadSystem", actions: [help, ignore], intentIdentifiers: [], options: []),
+        ])
+    }
+
+    /// Сколько минут подряд должна держаться нагрузка, чтобы предупредить
+    private func requiredMinutes(_ a: AppUsage) -> Int {
+        guard a.isSystem else { return minutes }
+        // Системным процессам даём больше времени: короткие всплески у них нормальны
+        return usuallyBusy.contains(a.name) ? max(minutes, 60) : max(minutes, 10)
+    }
+
+    /// kernel_task пропускаем: он «грузит» процессор, чтобы охладить Mac, это следствие, а не причина
+    private func watched(_ a: AppUsage) -> Bool {
+        a.isSystem ? (systemToo && a.name != "kernel_task" && !a.name.hasPrefix("kernel_task")) : a.canQuit
+    }
+
+    /// Возвращает программы, о которых пора предупредить (отдельно от показа, чтобы можно было проверить)
+    func due(apps: [AppUsage], now: Date) -> [AppUsage] {
+        let present = Set(apps.map(\.id))
+        since = since.filter { present.contains($0.key) }
+        for a in apps {
+            if a.cpu >= Double(threshold) {
+                since[a.id] = since[a.id] ?? now
+            } else if a.cpu < Double(threshold) * 0.7 {
+                since[a.id] = nil   // небольшие провалы ниже порога (80 → 75%) отсчёт не сбрасывают
+            }
+        }
+        guard enabled else { return [] }
+        return apps.filter { a in
+            guard watched(a), !ignored.contains(a.id), let start = since[a.id],
+                  now.timeIntervalSince(start) >= Double(requiredMinutes(a) * 60) else { return false }
+            // О программах — не чаще раза в 30 мин, о системных процессах — раза в 3 часа
+            if let last = lastNotified[a.id], now.timeIntervalSince(last) < (a.isSystem ? 10800 : 1800) { return false }
+            lastNotified[a.id] = now
+            return true
+        }
     }
 
     func check(apps: [AppUsage]) {
         let now = Date()
-        let present = Set(apps.map(\.id))
-        since = since.filter { present.contains($0.key) }
-        for a in apps {
-            if a.cpu >= Double(threshold) && !a.isSystem {
-                since[a.id] = since[a.id] ?? now
-            } else {
-                since[a.id] = nil
-            }
-        }
-        guard enabled else { return }
-        for a in apps where a.canQuit && !ignored.contains(a.id) {
-            guard let start = since[a.id], now.timeIntervalSince(start) >= Double(minutes * 60) else { continue }
-            if let last = lastNotified[a.id], now.timeIntervalSince(last) < 1800 { continue }   // не чаще раза в 30 мин
-            lastNotified[a.id] = now
-            notify(a, for: now.timeIntervalSince(start))
-        }
+        for a in due(apps: apps, now: now) { notify(a, for: now.timeIntervalSince(since[a.id] ?? now)) }
     }
 
     private func notify(_ app: AppUsage, for seconds: TimeInterval) {
@@ -282,10 +305,11 @@ final class LoadAlerts: NSObject, ObservableObject, UNUserNotificationCenterDele
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = "«\(app.name)» грузит процессор"
-            content.body = String(format: "Уже %d мин на %.0f%%. Из-за этого Mac греется и быстрее разряжается.",
-                                  Int(seconds / 60), app.cpu)
+            content.body = String(format: "Уже %d мин на %.0f%%. ", Int(seconds / 60), app.cpu)
+                + (app.isSystem ? "Это системный процесс macOS. Нажмите, чтобы узнать, что делать."
+                                : "Из-за этого Mac греется и быстрее разряжается.")
             content.sound = .default
-            content.categoryIdentifier = "load"
+            content.categoryIdentifier = app.isSystem ? "loadSystem" : "load"
             content.userInfo = ["id": app.id]
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "load-\(app.id)", content: content, trigger: nil))
         }
@@ -311,6 +335,7 @@ final class LoadAlerts: NSObject, ObservableObject, UNUserNotificationCenterDele
             if action == "ignore" {
                 self.ignore(id)
             } else if let app = self.monitor?.apps.first(where: { $0.id == id }) {
+                if app.isSystem { showAdvice(app); completionHandler(); return }
                 self.monitor?.confirmQuit(app)   // «Завершить…» или клик по уведомлению: спросим подтверждение
             }
             completionHandler()
@@ -326,6 +351,7 @@ struct SettingsMenu: View {
             Toggle("Температура в строке меню", isOn: $menuTemp)
             Divider()
             Toggle("Предупреждать о долгой нагрузке", isOn: $alerts.enabled)
+            Toggle("…и о системных процессах", isOn: $alerts.systemToo).disabled(!alerts.enabled)
             Picker("Порог", selection: $alerts.threshold) {
                 Text("50% ядра").tag(50); Text("80% ядра").tag(80); Text("100% ядра").tag(100); Text("200% (2 ядра)").tag(200)
             }

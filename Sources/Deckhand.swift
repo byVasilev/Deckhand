@@ -10,6 +10,7 @@ struct ProcSample {
     let ppid: pid_t
     let rssKB: Int
     let cpuSeconds: Double
+    let age: Double         // сколько секунд назад запущен
     let path: String
 }
 
@@ -22,6 +23,8 @@ struct AppUsage: Identifiable {
     let processCount: Int
     let mainPID: pid_t
     let pids: [pid_t]
+    let cpuTime: Double     // процессорное время с запуска, секунды (сумма по группе)
+    let age: Double         // сколько работает самый старый процесс группы, секунды
     let isGUI: Bool
     let isSystem: Bool
     var canQuit: Bool { !isSystem && mainPID != getpid() }
@@ -71,22 +74,22 @@ private func footprint(_ pid: pid_t) -> Int? {
 
 private func parseCPUTime(_ s: Substring) -> Double {
     // форматы: "MM:SS.ss", "HH:MM:SS.ss", "D-HH:MM:SS"
-    var total = 0.0
+    var total = 0.0, days = 0.0
     var str = String(s)
     if let dash = str.firstIndex(of: "-") {
-        total += (Double(str[..<dash]) ?? 0) * 86400
+        days = Double(str[..<dash]) ?? 0
         str = String(str[str.index(after: dash)...])
     }
     for part in str.split(separator: ":") {
         total = total * 60 + (Double(part) ?? 0)
     }
-    return total
+    return days * 86400 + total
 }
 
 private func readProcesses() -> [ProcSample] {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/bin/ps")
-    task.arguments = ["-axo", "pid=,ppid=,rss=,cputime=,comm="]
+    task.arguments = ["-axo", "pid=,ppid=,rss=,cputime=,etime=,comm="]
     let pipe = Pipe()
     task.standardOutput = pipe
     task.standardError = FileHandle.nullDevice
@@ -97,11 +100,11 @@ private func readProcesses() -> [ProcSample] {
 
     var result: [ProcSample] = []
     for line in text.split(separator: "\n") {
-        let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
-        guard parts.count == 5, let pid = pid_t(parts[0]), let ppid = pid_t(parts[1]),
+        let parts = line.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
+        guard parts.count == 6, let pid = pid_t(parts[0]), let ppid = pid_t(parts[1]),
               let rss = Int(parts[2]) else { continue }
-        result.append(ProcSample(pid: pid, ppid: ppid, rssKB: rss, cpuSeconds: parseCPUTime(parts[3]),
-                                 path: String(parts[4]).trimmingCharacters(in: .whitespaces)))
+        result.append(ProcSample(pid: pid, ppid: ppid, rssKB: rss, cpuSeconds: parseCPUTime(parts[3]), age: parseCPUTime(parts[4]),
+                                 path: String(parts[5]).trimmingCharacters(in: .whitespaces)))
     }
     return result
 }
@@ -216,7 +219,7 @@ final class Monitor: ObservableObject {
         let dt = lastTime.map { now.timeIntervalSince($0) } ?? 0
         let pathByPID = Dictionary(procs.map { ($0.pid, $0.path) }, uniquingKeysWith: { a, _ in a })
 
-        struct Acc { var name: String; var bundle: String?; var ownerPath: String; var cpu = 0.0; var mem = 0; var count = 0; var mainPID: pid_t; var pids: [pid_t] = [] }
+        struct Acc { var name: String; var bundle: String?; var ownerPath: String; var cpu = 0.0; var time = 0.0; var age = 0.0; var mem = 0; var count = 0; var mainPID: pid_t; var pids: [pid_t] = [] }
         var groups: [String: Acc] = [:]
         var newCPU: [pid_t: Double] = [:]
         var total = 0.0
@@ -251,6 +254,8 @@ final class Monitor: ObservableObject {
             if p.pid != owner, groups[g.key] == nil, !usedOwner { acc.mainPID = p.pid }
             acc.pids.append(p.pid)
             acc.cpu += cpu
+            acc.time += p.cpuSeconds
+            acc.age = max(acc.age, p.age)
             acc.mem += mem
             acc.count += 1
             groups[g.key] = acc
@@ -268,7 +273,7 @@ final class Monitor: ObservableObject {
                             icon: icon(for: a.bundle, fallback: a.name),
                             cpu: a.cpu, memoryBytes: a.mem, processCount: a.count,
                             mainPID: runningApp?.processIdentifier ?? a.mainPID,
-                            pids: a.pids,
+                            pids: a.pids, cpuTime: a.time, age: a.age,
                             isGUI: runningApp != nil,
                             isSystem: isSystemPath(a.bundle ?? a.ownerPath))
         }
@@ -361,13 +366,14 @@ private let knownProcesses: [(match: String, text: String)] = [
     ("ControlCenter", "Пункт управления в строке меню: Wi-Fi, звук, яркость."),
     ("AppleBCMWLAN", "Драйвер Wi-Fi."),
     ("airportd", "Управление Wi-Fi."),
+    ("BTLEServer", "Служба Bluetooth LE: связь с мышью, клавиатурой, часами и другими устройствами. В норме почти не грузит процессор."),
     ("bluetoothd", "Bluetooth: наушники, мышь, клавиатура."),
     ("photoanalysisd", "Фото: распознаёт лица и предметы на снимках. Работает, когда Mac простаивает."),
     ("photolibraryd", "Фото: обслуживает медиатеку."),
     ("backupd", "Time Machine: резервное копирование."),
     ("cloudd", "iCloud: синхронизация данных."),
     ("bird", "iCloud Drive: синхронизация файлов."),
-    ("fileproviderd", "Синхронизация облачных папок (iCloud Drive, Google Drive, Dropbox)."),
+    ("fileproviderd", "Синхронизация облачных папок (iCloud Drive, Google Drive, Dropbox). Много работает, пока загружаются файлы. Часами без синхронизации — признак зависания."),
     ("nsurlsessiond", "Фоновые загрузки: обновления, iCloud, App Store."),
     ("softwareupdated", "Проверка и загрузка обновлений macOS."),
     ("syspolicyd", "Проверка безопасности программ перед запуском."),
@@ -394,9 +400,10 @@ private let knownProcesses: [(match: String, text: String)] = [
     ("Deckhand", "Это приложение. Оно само почти ничего не потребляет."),
 ]
 
-func explain(_ app: AppUsage) -> String {
+/// Что это за процесс, одной-двумя фразами
+func systemSummary(_ app: AppUsage) -> String {
     let n = app.name
-    var text: String
+    let text: String
     if let k = knownProcesses.first(where: { n == $0.match || n.hasPrefix($0.match + " ") || n.hasPrefix($0.match + "_")
                                              || (n.contains(".") && n.hasSuffix($0.match)) }) {
         text = k.text
@@ -407,11 +414,16 @@ func explain(_ app: AppUsage) -> String {
     } else {
         text = "Фоновый процесс, его запустила программа или установленная утилита."
     }
+    return text
+}
+
+func explain(_ app: AppUsage) -> String {
+    var text = systemSummary(app)
     if app.processCount > 1 {
         text += app.isGUI ? " Процессов: \(app.processCount). Это вкладки, расширения и помощники программы, они посчитаны вместе."
                           : " Процессов в группе: \(app.processCount)."
     }
-    text += app.isSystem ? " 🔒 Системный: закрыть нельзя." : (app.canQuit ? " Можно завершить крестиком справа." : "")
+    text += app.isSystem ? " 🔒 Системный. Правый клик — что делать." : (app.canQuit ? " Можно завершить крестиком справа." : "")
     return text
 }
 
@@ -444,8 +456,7 @@ func formatBytes(_ b: Int) -> String {
 }
 
 enum SortMode: String, CaseIterable {
-    case cpu = "Нагрузка (нагрев)", memory = "Память"
-    var symbol: String { self == .cpu ? "flame" : "memorychip" }
+    case cpu = "Сейчас", time = "С запуска", memory = "Память"
 }
 
 struct Bar: View {
@@ -482,8 +493,12 @@ struct LoadTab: View {
     /// Свежий порядок по выбранной сортировке
     func computeOrder() -> [String] {
         let base = showSystem ? monitor.apps : monitor.apps.filter { !$0.isSystem }
-        let list = sort == .cpu ? base.sorted { ($0.cpu, $0.memoryBytes) > ($1.cpu, $1.memoryBytes) }
-                                : base.sorted { $0.memoryBytes > $1.memoryBytes }
+        let list: [AppUsage]
+        switch sort {
+        case .cpu: list = base.sorted { ($0.cpu, $0.memoryBytes) > ($1.cpu, $1.memoryBytes) }
+        case .memory: list = base.sorted { $0.memoryBytes > $1.memoryBytes }
+        case .time: list = base.sorted { $0.cpuTime > $1.cpuTime }
+        }
         return list.prefix(Self.rowCount).map(\.id)
     }
 
@@ -608,6 +623,8 @@ struct LoadTab: View {
             if t.canQuit {
                 Button("Завершить") { monitor.confirmQuit(t) }
                     .controlSize(.small).tint(Theme.red).buttonStyle(.borderedProminent)
+            } else if t.isSystem {
+                Button("Что делать") { showAdvice(t) }.controlSize(.small)
             }
         }
         .padding(10)
@@ -652,8 +669,14 @@ struct LoadTab: View {
                     Image(systemName: app.isSystem ? "lock.fill" : "info.circle.fill")
                         .foregroundStyle(app.isSystem ? Theme.secondary : Theme.blue)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(app.name).font(.caption).bold()
-                        Text(explain(app)).font(.caption).foregroundStyle(Theme.secondary)
+                        HStack {
+                            Text(app.name).font(.caption).bold().lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(formatDuration(app.cpuTime)) ЦП за \(formatDuration(app.age))")
+                                .font(.caption2.monospacedDigit()).lineLimit(1).fixedSize()
+                                .foregroundStyle(app.heavyOverTime ? Theme.amber : Theme.secondary)
+                        }
+                        Text(explain(app)).font(.caption).lineLimit(4).foregroundStyle(Theme.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
@@ -688,10 +711,13 @@ struct LoadTab: View {
     func row(_ app: AppUsage) -> some View {
         let level = Level(cpu: app.cpu)
         let isHover = hovered == app.id
-        let frac: Double = sort == .cpu
-            ? app.cpu / 100
-            : Double(app.memoryBytes) / Double(max(1, sorted.first?.memoryBytes ?? 1))
-        let barColor: Color = sort == .cpu ? level.color : Theme.blue
+        let frac: Double
+        switch sort {
+        case .cpu: frac = app.cpu / 100
+        case .memory: frac = Double(app.memoryBytes) / Double(max(1, sorted.first?.memoryBytes ?? 1))
+        case .time: frac = app.cpuTime / max(1, sorted.first?.cpuTime ?? 1)
+        }
+        let barColor: Color = sort == .cpu ? level.color : (sort == .time && app.heavyOverTime ? Theme.amber : Theme.blue)
 
         return HStack(spacing: 8) {
             Group {
@@ -718,6 +744,11 @@ struct LoadTab: View {
                             .help("Системный процесс macOS: завершать нельзя")
                     }
                     Spacer(minLength: 4)
+                    if app.cpuTime >= 60 {
+                        Text(formatDuration(app.cpuTime)).font(.caption2.monospacedDigit()).fixedSize()
+                            .foregroundStyle(app.heavyOverTime ? Theme.amber : Theme.secondary)
+                            .help(app.cpuTimeHint)
+                    }
                 }
                 Bar(fraction: frac, color: barColor)
             }
@@ -750,6 +781,9 @@ struct LoadTab: View {
         .contextMenu {
             if app.canQuit {
                 Button("Завершить…") { monitor.confirmQuit(app) }
+            }
+            if app.isSystem {
+                Button("Что это и что делать") { showAdvice(app) }
             }
             if app.isGUI {
                 Button("Показать программу") {
